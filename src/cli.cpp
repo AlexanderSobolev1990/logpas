@@ -247,8 +247,15 @@ int run_cli(int argc, char** argv) {
     check_response(response);
     if (request.command == Command::Export) {
         // Preserve the existing explicitly requested export behavior.
-        std::ofstream output(storage_dir() + "/vault.json");
+        const std::string path = storage_dir() + "/vault.json";
+        std::ofstream output(path);
+        if (!output.is_open()) throw std::runtime_error("cannot open export file: " + path);
         output.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
+        if (!output) throw std::runtime_error("cannot write export file: " + path);
+        output.flush();
+        if (!output) throw std::runtime_error("cannot flush export file: " + path);
+        output.close();
+        if (output.fail()) throw std::runtime_error("cannot close export file: " + path);
     } else if (!response.payload.empty()) {
         std::cout.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
         std::cout.flush();

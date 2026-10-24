@@ -265,6 +265,21 @@ class Scenarios(base.Regressions):
         (self.vault_dir / 'vault.json').mkdir()
         code, output = self.auth(['--dec']).finish()
         self.assertNotEqual(code, 0, 'export reported success although vault.json is a directory: ' + output)
+        self.assertIn('cannot open export file:', output)
+        self.assertIn(str(self.vault_dir / 'vault.json'), output)
+
+    def test_export_write_and_flush_failures_are_reported(self):
+        if not Path('/dev/full').exists():
+            self.skipTest('requires the Linux ENOSPC test device')
+        (self.vault_dir / 'vault.json').symlink_to('/dev/full')
+        for stage in ['flush', 'write']:
+            if stage == 'write':
+                self.import_entries([{'site': 'large-export', 'login': 'user', 'password': 'p' * 65536}])
+            original = self.vault.read_bytes()
+            code, output = self.auth(['--dec']).finish()
+            self.assertEqual(code, 1, output)
+            self.assertIn('cannot ' + stage + ' export file:', output)
+            self.assertEqual(self.vault.read_bytes(), original)
 
     def test_record_limit_cannot_be_bypassed_by_add(self):
         entries = [{'site': str(i), 'login': 'u', 'password': 'p'} for i in range(10000)]
@@ -586,6 +601,7 @@ else:
         try:
             code, output = self.auth(['--dec']).finish()
             self.assertNotEqual(code, 0, 'readonly export destination reported success: ' + output)
+            self.assertIn('cannot open export file:', output)
             self.assertEqual(destination.read_text(), 'previous-export')
         finally:
             destination.chmod(0o600)
