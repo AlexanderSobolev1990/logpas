@@ -1,0 +1,922 @@
+#!/usr/bin/env python3
+"""Adversarial user scenarios. Only synthetic /tmp vaults and fake clipboards.
+
+Run separately from the baseline suite:
+    python3 tests/scenarios.py /path/to/logpas_test
+Failures are deliberately not hidden as expected failures.
+"""
+import concurrent.futures
+import fcntl
+import itertools
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import socket
+import stat
+import struct
+import sys
+import termios
+import time
+import unittest
+
+# The fixture consumes the executable argument and redirects only the test app.
+import regressions as base
+
+
+class Scenarios(base.Regressions):
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def import_entries(self, entries, master=base.MASTER, existing=True):
+        source = self.root / 'source.json'
+        source.write_text(json.dumps({'entries': entries}, ensure_ascii=False))
+        terminal = self.terminal(['--enc', str(source)])
+        if existing:
+            terminal.expect('Current master password: ', timeout=90)
+            terminal.send(base.MASTER)
+        terminal.expect('New master password: ')
+        terminal.send(master)
+        terminal.expect('Repeat new master password: ')
+        terminal.send(master)
+        code, output = terminal.finish(timeout=90)
+        self.assertEqual(code, 0, output)
+
+    def change_master(self, new='changed-master'):
+        terminal = self.auth(['--passwd'])
+        terminal.expect('New master password: ')
+        terminal.send(new)
+        terminal.expect('Repeat new master password: ')
+        terminal.send(new)
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+
+    def cached_rpc(self, command, site='', login='', password=''):
+        result, _, ticket, message, _ = self.rpc(1)
+        self.assertEqual(result, 0, message)
+        return self.rpc(command, ticket=ticket, fields=[site.encode(), login.encode(), b'', b'', password.encode(), b''])
+
+    def assert_model(self, model):
+        result, _, _, message, payload = self.cached_rpc(16)
+        self.assertEqual(result, 0, message)
+        self.assertEqual(set(payload.decode().splitlines()), set(model))
+        for site, (login, password) in model.items():
+            result, _, _, message, payload = self.cached_rpc(12, site)
+            self.assertEqual(result, 0, message)
+            self.assertEqual(payload.decode(), login + '\n' + password + '\n')
+
+    def test_help_and_version_have_no_storage_side_effects(self):
+        shutil.rmtree(self.vault_dir)
+        for args in [[], ['--help'], ['--ver']]:
+            self.assert_ok(self.command(args))
+            self.assertFalse(self.vault_dir.exists())
+            self.assertFalse(list(self.runtime.iterdir()))
+
+    def test_empty_vault_full_lifecycle(self):
+        self.vault.unlink()
+        terminal = self.terminal(['--init'])
+        terminal.expect('New master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Repeat new master password: ')
+        terminal.send(base.MASTER)
+        self.assertEqual(terminal.finish()[0], 0)
+        self.assertEqual(self.assert_ok(self.command(['--list'])), '')
+        self.assertEqual(self.assert_ok(self.command(['--srch', 'anything'])), '')
+        self.assertEqual(self.finish_entry(self.terminal(['--add', 'only', 'user']))[0], 0)
+        terminal = self.auth(['--del', 'only'])
+        terminal.expect('Repeat master password: ')
+        terminal.send(base.MASTER)
+        self.assertEqual(terminal.finish()[0], 0)
+        code, output = self.auth(['--all']).finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(output[output.index('{'):]), {'entries': []})
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+
+    def test_unicode_spaces_punctuation_and_case_sensitive_sites(self):
+        self.unlock()
+        model = {'legacy-site': ('legacy-user', 'legacy-secret')}
+        for site, login, password in [
+            ('Почта.example/вход', 'Иван Петров', 'Секрет🔑"\\<>$`'),
+            ('space site', 'space user', ' spaced password '),
+            ('Example.COM', 'UPPER', 'case-one'), ('example.com', 'lower', 'case-two'),
+            ('site;$(touch nope)', 'user|&<>', '";$(echo unsafe)`'),
+        ]:
+            code, output = self.finish_entry(self.terminal(['--add', site, login]), password)
+            self.assertEqual(code, 0, output)
+            model[site] = (login, password)
+        self.assert_model(model)
+        search = self.assert_ok(self.command(['--srch', 'example']))
+        self.assertIn('example.com', search)
+        self.assertNotIn('Example.COM', search)
+        self.assertFalse((self.root / 'nope').exists())
+
+    def test_duplicate_and_missing_mutations_preserve_ciphertext(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        for args in [['--add', 'legacy-site', 'other'], ['--upd', 'missing', 'other']]:
+            code, output = self.finish_entry(self.terminal(args))
+            self.assertEqual(code, 1, output)
+            self.assertEqual(self.vault.read_bytes(), original)
+        for args in [['--show', 'missing'], ['--cp', 'missing'], ['--cl', 'missing']]:
+            self.assertEqual(self.command(args).returncode, 1)
+            self.assertEqual(self.vault.read_bytes(), original)
+        self.assertFalse((self.root / 'clipboard').exists())
+
+    def test_invalid_metadata_is_rejected_without_saving(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        for site, login in [('bad\nsite', 'user'), ('site', 'bad\tlogin'), ('bad\x1bsite', 'user'),
+                            ('site', 'bad\x7flogin'), ('x' * 4097, 'user'), ('site', 'x' * 4097)]:
+            code, output = self.finish_entry(self.terminal(['--add', site, login]))
+            self.assertEqual(code, 1, output)
+            self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_metadata_boundary_4096_bytes_roundtrips(self):
+        self.unlock()
+        site, login = 's' * 4096, 'u' * 4096
+        code, output = self.finish_entry(self.terminal(['--add', site, login]))
+        self.assertEqual(code, 0, output)
+        shown = self.assert_ok(self.command(['--show', site]))
+        self.assertEqual(shown, login + '\nnew-secret\n')
+
+    def test_empty_or_mismatched_entry_password_never_saves(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        for first, second in [('', ''), ('one', 'two')]:
+            terminal = self.terminal(['--add', 'rejected', 'user'])
+            terminal.expect('Entry password: ')
+            terminal.send(first)
+            terminal.expect('Repeat entry password: ')
+            terminal.send(second)
+            code, output = terminal.finish()
+            self.assertEqual(code, 1, output)
+            self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_rejected_initial_master_never_creates_vault(self):
+        self.vault.unlink()
+        for first, second in [('', ''), ('one', 'two')]:
+            terminal = self.terminal(['--init'])
+            terminal.expect('New master password: ')
+            terminal.send(first)
+            terminal.expect('Repeat new master password: ')
+            terminal.send(second)
+            code, output = terminal.finish()
+            self.assertEqual(code, 1, output)
+            self.assertFalse(self.vault.exists())
+
+    def test_failed_password_change_preserves_master_and_vault(self):
+        original = self.vault.read_bytes()
+        for current, new, repeat in [(base.MASTER, '', ''), (base.MASTER, 'one', 'two'), ('wrong', 'new', 'new')]:
+            terminal = self.auth(['--passwd'], current)
+            terminal.expect('New master password: ')
+            terminal.send(new)
+            terminal.expect('Repeat new master password: ')
+            terminal.send(repeat)
+            self.assertEqual(terminal.finish()[0], 1)
+            self.assertEqual(self.vault.read_bytes(), original)
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+
+    def test_delete_confirmation_mismatch_and_wrong_master(self):
+        original = self.vault.read_bytes()
+        for first, repeat in [(base.MASTER, 'wrong'), ('wrong', 'wrong')]:
+            terminal = self.auth(['--del', 'legacy-site'], first)
+            terminal.expect('Repeat master password: ')
+            terminal.send(repeat)
+            self.assertEqual(terminal.finish()[0], 1)
+            self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_new_vault_import_without_existing_master(self):
+        self.vault.unlink()
+        self.import_entries([{'site': 'new-import', 'login': 'user', 'password': 'secret'}], existing=False)
+        self.assertIn('new-import', self.assert_ok(self.command(['--list'])))
+        self.assertFalse((self.vault_dir / 'vault.enc.bak').exists())
+
+    def test_empty_import_and_empty_export_roundtrip(self):
+        self.import_entries([])
+        code, output = self.auth(['--dec']).finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads((self.vault_dir / 'vault.json').read_text()), {'entries': []})
+        self.assertEqual(self.assert_ok(self.command(['--list'])), '')
+
+    def test_import_escaped_password_roundtrips_exactly(self):
+        password = 'new\nline\tquote"slash\\nul\0emoji🔐'
+        self.import_entries([{'site': 'escaped', 'login': 'user', 'password': password}])
+        self.assertEqual(self.assert_ok(self.command(['--show', 'escaped'])), 'user\n' + password + '\n')
+        code, output = self.auth(['--dec']).finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads((self.vault_dir / 'vault.json').read_text())['entries'][0]['password'], password)
+
+    def test_import_password_boundary_65536_and_clipboard(self):
+        password = 'x' * 65536
+        self.import_entries([{'site': 'large-password', 'login': 'user', 'password': password}])
+        self.assertEqual(self.assert_ok(self.command(['--show', 'large-password'])), 'user\n' + password + '\n')
+        self.assert_ok(self.command(['--cp', 'large-password']))
+        self.assertEqual((self.root / 'clipboard').read_text(), password)
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual((self.root / 'clipboard').read_text(), '')
+
+    def test_invalid_import_schema_matrix_preserves_original(self):
+        source = self.root / 'invalid.json'
+        original = self.vault.read_bytes()
+        entry = {'site': 's', 'login': 'u', 'password': 'p'}
+        cases = ['', 'null', '[]', '{}', '{', '{"entries":null}', '{"entries":true}',
+                 '{"entries":[1]}', '{"entries":[{}]}', '{"entries":{"x":{}}}',
+                 '{"entries":[]} trailing', '{"entries":[{"site":"a","login":"b","password":"c"}]}{}']
+        for field in entry:
+            for bad in ['', [], {}, {'nested': 'x'}]:
+                item = dict(entry, **{field: bad})
+                cases.append(json.dumps({'entries': [item]}))
+            item = dict(entry)
+            item.pop(field)
+            cases.append(json.dumps({'entries': [item]}))
+        for item in [dict(entry, site='s' * 4097), dict(entry, login='u' * 4097),
+                     dict(entry, password='p' * 65537), dict(entry, site='bad\0site')]:
+            cases.append(json.dumps({'entries': [item]}))
+        cases.append(json.dumps({'entries': [dict(entry, site=str(i)) for i in range(10001)]}))
+        for data in cases:
+            with self.subTest(data=data[:120]):
+                source.write_text(data)
+                result = self.command(['--enc', str(source)])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn('stdin is not a terminal', result.stderr)
+                self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_import_nonregular_missing_and_unreadable_sources(self):
+        fifo = self.root / 'fifo'
+        os.mkfifo(fifo)
+        unreadable = self.root / 'unreadable.json'
+        unreadable.write_text('{"entries":[]}')
+        unreadable.chmod(0)
+        try:
+            for source in [self.root / 'missing', self.root, fifo, Path('/dev/null'), unreadable]:
+                with self.subTest(source=source):
+                    result = self.command(['--enc', str(source)])
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('regular JSON file', result.stderr)
+        finally:
+            unreadable.chmod(0o600)
+
+    def test_failed_export_is_reported_as_error(self):
+        # A directory at the destination is a portable failure even as root.
+        (self.vault_dir / 'vault.json').mkdir()
+        code, output = self.auth(['--dec']).finish()
+        self.assertNotEqual(code, 0, 'export reported success although vault.json is a directory: ' + output)
+
+    def test_record_limit_cannot_be_bypassed_by_add(self):
+        entries = [{'site': str(i), 'login': 'u', 'password': 'p'} for i in range(10000)]
+        self.import_entries(entries)
+        original = self.vault.read_bytes()
+        code, output = self.finish_entry(self.terminal(['--add', 'overflow', 'user']), timeout=90)
+        if code == 0:
+            reopened = self.command(['--list'])
+            self.assertNotEqual(reopened.returncode, 0)
+            self.assertIn('10000', reopened.stderr)
+            self.assertEqual((self.vault_dir / 'vault.enc.bak').read_bytes(), original)
+            self.fail('adding record 10001 reported success and made the vault unreadable: ' + reopened.stderr)
+        self.assertNotEqual(code, 0, 'adding record 10001 succeeded; parser refuses to reopen this vault: ' + output)
+        self.assertEqual(self.vault.read_bytes(), original)
+        self.assert_ok(self.command(['--list']))
+        # Updating an existing entry is still allowed at the record limit.
+        code, output = self.finish_entry(self.terminal(['--upd', '0', 'updated-at-limit']), timeout=90)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.assert_ok(self.command(['--show', '0'])), 'updated-at-limit\nnew-secret\n')
+        listing = self.assert_ok(self.command(['--list']))
+        self.assertEqual(len(listing.splitlines()), 10000)
+
+    def test_recovery_missing_primary_restores_valid_backup(self):
+        original = self.vault.read_bytes()
+        backup = self.vault_dir / 'vault.enc.bak'
+        backup.write_bytes(original)
+        self.vault.unlink()
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        terminal.send('RESTORE')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.vault.read_bytes(), original)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(self.auth(['--list', '--no-cache']).finish()[0], 0)
+
+    def test_recovery_refuses_changed_files_during_confirmation(self):
+        original = self.vault.read_bytes()
+        backup = self.vault_dir / 'vault.enc.bak'
+        for target in [backup, self.vault]:
+            backup.write_bytes(original)
+            self.vault.write_bytes(original)
+            terminal = self.terminal(['--recover'])
+            terminal.expect('Backup master password: ')
+            terminal.send(base.MASTER)
+            terminal.expect('Type RESTORE: ')
+            target.write_bytes(original)  # ctime changes even with identical bytes.
+            before = self.vault.read_bytes()
+            terminal.send('RESTORE')
+            code, output = terminal.finish()
+            self.assertEqual(code, 1, output)
+            self.assertIn('changed', output)
+            self.assertEqual(self.vault.read_bytes(), before)
+
+    def test_lock_revokes_recovery_confirmation(self):
+        (self.vault_dir / 'vault.enc.bak').write_bytes(self.vault.read_bytes())
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        self.assert_ok(self.command(['--lock']))
+        original = self.vault.read_bytes()
+        terminal.send('RESTORE')
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertIn('authorization expired or was locked', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_recovery_confirmation_expires_after_30_seconds(self):
+        (self.vault_dir / 'vault.enc.bak').write_bytes(self.vault.read_bytes())
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        original = self.vault.read_bytes()
+        time.sleep(30.5)
+        terminal.send('RESTORE')
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_old_master_backup_can_restore_after_password_change(self):
+        original = self.vault.read_bytes()
+        self.change_master()
+        self.assertEqual((self.vault_dir / 'vault.enc.bak').read_bytes(), original)
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        terminal.send('RESTORE')
+        self.assertEqual(terminal.finish()[0], 0)
+        self.assertEqual(self.auth(['--list', '--no-cache']).finish()[0], 0)
+
+    def test_pending_add_after_master_change_requires_new_master(self):
+        self.unlock()
+        terminal = self.terminal(['--add', 'pending-new-master', 'user'])
+        terminal.expect('Entry password: ')
+        self.change_master()
+        terminal.send('pending-secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('pending-secret')
+        terminal.expect('Master password (session locked or expired): ')
+        terminal.send('changed-master')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertIn('pending-secret', self.assert_ok(self.command(['--show', 'pending-new-master'])))
+
+    def test_pending_add_rejects_old_master_after_password_change(self):
+        self.unlock()
+        terminal = self.terminal(['--add', 'old-master-must-fail', 'user'])
+        terminal.expect('Entry password: ')
+        self.change_master()
+        original = self.vault.read_bytes()
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('secret')
+        terminal.expect('Master password (session locked or expired): ')
+        terminal.send(base.MASTER)
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_no_cache_and_timeout_zero_never_unlock_following_command(self):
+        for args in [['--list', '--no-cache'], ['--list', '--timeout', '0']]:
+            self.assertEqual(self.auth(args).finish()[0], 0)
+            self.assertEqual(self.auth(['--list']).finish()[0], 0)
+            self.assert_ok(self.command(['--lock']))
+
+    def test_timeout_option_overrides_invalid_environment(self):
+        code, output = self.auth(['--list', '--timeout', '3600'], LOGPAS_CACHE_SECONDS='invalid').finish()
+        self.assertEqual(code, 0, output)
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual(self.auth(['--list', '--no-cache'], LOGPAS_CACHE_SECONDS='invalid').finish()[0], 0)
+
+    def test_file_lock_timeout_does_not_pin_idle_key(self):
+        self.unlock(timeout=2)
+        with (self.vault_dir / 'vault.lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = time.monotonic()
+            result = self.command(['--list'])
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('busy', result.stderr)
+            self.assertLess(time.monotonic() - start, 8)
+            result, _, ticket, _, _ = self.rpc(1)
+            self.assertEqual(result, 0)
+            self.assertEqual(ticket, 0)
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+
+    def test_daemon_restart_loses_cache_and_preserves_vault(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        self.stop_agent()
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_stale_socket_after_sigkill_can_be_replaced(self):
+        self.unlock()
+        path = next(self.runtime.glob('logpas/*.sock'))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(path))
+            pid = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+
+    def test_clipboard_primary_failure_is_optional(self):
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        helper.write_text(original.replace("if '-o' in sys.argv:", "if selection == 'primary': sys.exit(1)\nif '-o' in sys.argv:"))
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.assertEqual((self.root / 'clipboard').read_text(), 'legacy-secret')
+        helper.write_text(original)
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual((self.root / 'clipboard').read_text(), '')
+
+    def test_clipboard_backend_missing_fails_without_mutating_vault(self):
+        self.unlock()
+        self.stop_agent()
+        original = self.vault.read_bytes()
+        code, output = self.auth(['--cp', 'legacy-site'], PATH=str(self.root / 'empty-bin')).finish()
+        self.assertEqual(code, 1, output)
+        self.assertIn('backend not found', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_lock_preserves_user_replacement_in_both_selections(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        for selection in ['clipboard', 'primary']:
+            (self.root / selection).write_text('user-' + selection)
+        self.assert_ok(self.command(['--lock']))
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_text(), 'user-' + selection)
+
+    def test_clipboard_wayland_backend_with_fake_helpers(self):
+        fakebin = self.root / 'fakebin'
+        script = '''#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+root = Path(os.environ['LOGPAS_TEST_HOME'])
+path = root / ('primary' if '--primary' in sys.argv else 'clipboard')
+if 'wl-paste' in sys.argv[0]:
+    if path.exists(): sys.stdout.buffer.write(path.read_bytes())
+else:
+    path.write_bytes(sys.stdin.buffer.read())
+'''
+        for name in ['wl-copy', 'wl-paste']:
+            (fakebin / name).write_text(script)
+            (fakebin / name).chmod(0o700)
+        self.env['WAYLAND_DISPLAY'] = 'wayland-test'
+        self.unlock()
+        self.assert_ok(self.command(['--cl', 'legacy-site']))
+        self.assertEqual((self.root / 'clipboard').read_text(), 'legacy-user')
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual((self.root / 'clipboard').read_text(), '')
+
+    def test_clipboard_xsel_backend_with_fake_helper(self):
+        helper = self.root / 'fakebin/xclip'
+        script = helper.read_text().replace("'primary' in sys.argv", "'--primary' in sys.argv").replace("'-o' in sys.argv", "'--output' in sys.argv")
+        helper.unlink()
+        helper = self.root / 'fakebin/xsel'
+        helper.write_text(script)
+        helper.chmod(0o700)
+        # Isolate backend discovery from installed desktop helpers.
+        self.env['PATH'] = str(helper.parent)
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.assertEqual((self.root / 'clipboard').read_text(), 'legacy-secret')
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual((self.root / 'clipboard').read_text(), '')
+
+    def test_protocol_oversized_fields_and_flags_are_rejected(self):
+        self.unlock()
+        path = next(self.runtime.glob('logpas/*-v3.sock'))
+        frames = [struct.pack('<IIIIQ', 0x4c505333, 1, timeout, flags, 0)
+                  for timeout, flags in [(3601, 0), (120, 2), (0xffffffff, 0)]]
+        frames += [struct.pack('<IIIIQ', 0x4c505333, 12, 120, 0, 0) + struct.pack('<I', 0xffffffff)]
+        for frame in frames:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(4)
+                client.connect(str(path))
+                client.sendall(frame)
+                client.shutdown(socket.SHUT_WR)
+                response = b''
+                while True:
+                    try:
+                        chunk = client.recv(4096)
+                    except ConnectionResetError:
+                        # A rejected header can leave an unread request body.
+                        if response:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    response += chunk
+                self.assertGreaterEqual(len(response), 8)
+                self.assertEqual(struct.unpack('<II', response[:8]), (0x4c505333, 2))
+                self.assertNotIn(b'legacy-secret', response)
+        self.assert_ok(self.command(['--list']))
+
+    def test_randomized_operations_match_an_independent_model(self):
+        self.unlock()
+        rng = random.Random(20261025)
+        model = {'legacy-site': ('legacy-user', 'legacy-secret')}
+        for step in range(180):
+            site = 'model-' + str(rng.randrange(12))
+            login, password = 'login-' + str(step), 'secret-' + str(step)
+            command = rng.choice([9, 9, 10, 12])
+            before = self.vault.read_bytes()
+            result, _, _, message, payload = self.cached_rpc(command, site, login, password)
+            success = (command == 9 and site not in model) or (command in [10, 12] and site in model)
+            self.assertEqual(result, 0 if success else 2, (step, command, message))
+            if success and command in [9, 10]:
+                model[site] = (login, password)
+            elif not success or command == 12:
+                self.assertEqual(self.vault.read_bytes(), before)
+            self.assert_model(model)
+
+    def test_parallel_cached_writes_have_no_lost_updates(self):
+        self.unlock()
+        def write(index):
+            # Four concurrent requests remain below the deliberate worker cap.
+            return index, self.cached_rpc(9, 'parallel-' + str(index), 'user', 'secret-' + str(index))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for index, (result, _, _, message, _) in pool.map(write, range(40)):
+                self.assertEqual(result, 0, (index, message))
+        self.assert_model(dict({'legacy-site': ('legacy-user', 'legacy-secret')},
+                               **{'parallel-' + str(i): ('user', 'secret-' + str(i)) for i in range(40)}))
+
+    def test_concurrent_duplicate_add_has_exactly_one_winner(self):
+        self.unlock()
+        def write(index):
+            return self.cached_rpc(9, 'single-winner', 'user', 'secret-' + str(index))[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(write, range(4)))
+        self.assertEqual(results.count(0), 1, results)
+        self.assertEqual(results.count(2), 3, results)
+
+    def test_permissions_and_ciphertext_do_not_expose_secrets(self):
+        self.unlock()
+        self.assertEqual(self.finish_entry(self.terminal(['--add', 'security', 'user']), 'unique-plaintext-marker')[0], 0)
+        self.assertEqual(stat.S_IMODE(self.vault_dir.stat().st_mode), 0o700)
+        for path in [self.vault, self.vault_dir / 'vault.enc.bak']:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertNotIn(b'unique-plaintext-marker', path.read_bytes())
+            self.assertNotIn(b'legacy-secret', path.read_bytes())
+        for path in self.runtime.glob('logpas/*.sock'):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertFalse(list(self.vault_dir.glob('vault.tmp.*')))
+        self.assertFalse((self.vault_dir / 'vault.bak.tmp').exists())
+
+    def test_readonly_export_destination_returns_failure(self):
+        destination = self.vault_dir / 'vault.json'
+        destination.write_text('previous-export')
+        destination.chmod(0o400)
+        try:
+            code, output = self.auth(['--dec']).finish()
+            self.assertNotEqual(code, 0, 'readonly export destination reported success: ' + output)
+            self.assertEqual(destination.read_text(), 'previous-export')
+        finally:
+            destination.chmod(0o600)
+
+    def test_entry_input_4096_bytes_without_terminal_truncation(self):
+        self.unlock()
+        terminal = self.terminal(['--add', 'max-input', 'user'])
+        terminal.expect('Entry password: ')
+        # Linux canonical TTY input truncates at 4095 bytes before the newline.
+        # Disable only canonical buffering to reach the application's own limit.
+        attributes = termios.tcgetattr(terminal.slave)
+        attributes[3] &= ~termios.ICANON
+        attributes[6][termios.VMIN] = 1
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
+        terminal.send('p' * 4096)
+        terminal.expect('Repeat entry password: ')
+        # Each prompt restores its own saved terminal attributes on exit.
+        attributes = termios.tcgetattr(terminal.slave)
+        attributes[3] &= ~termios.ICANON
+        attributes[6][termios.VMIN] = 1
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
+        terminal.send('p' * 4096)
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.assert_ok(self.command(['--show', 'max-input'])), 'user\n' + 'p' * 4096 + '\n')
+
+    def test_oversized_entry_input_fails_and_restores_echo(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'oversized-input', 'user'])
+        terminal.expect('Entry password: ')
+        attributes = termios.tcgetattr(terminal.slave)
+        attributes[3] &= ~termios.ICANON
+        attributes[6][termios.VMIN] = 1
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
+        terminal.send('p' * 4097)
+        self.assertEqual(terminal.process.wait(timeout=5), 1)
+        self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
+        _, output = terminal.finish()
+        self.assertIn('exceeds 4096', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_canonical_terminal_does_not_silently_truncate_password(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'canonical-long', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send('p' * 4097)
+        terminal.expect('Repeat entry password: ')
+        terminal.send('p' * 4097)
+        code, output = terminal.finish()
+        if code == 0:
+            shown = self.assert_ok(self.command(['--show', 'canonical-long']))
+            stored = shown[len('user\n'):-1]
+            self.assertEqual(len(stored), 4097,
+                             '4097-byte input silently stored as {} bytes'.format(len(stored)))
+            self.assertEqual(stored, 'p' * 4097)
+        else:
+            self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_clipboard_failure_queue_is_bounded_and_can_be_drained(self):
+        self.unlock()
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        helper.write_text(original + '\nif "-o" not in sys.argv: sys.exit(1)\n')
+        for _ in range(34):
+            result = self.command(['--cp', 'legacy-site'])
+            self.assertEqual(result.returncode, 1)
+        self.assertIn('too many unconfirmed', result.stderr)
+        helper.write_text(original)
+        self.assert_ok(self.command(['--lock']))
+        end = time.monotonic() + 8
+        while (self.root / 'clipboard').read_text() and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertEqual((self.root / 'clipboard').read_text(), '')
+
+    def test_nonprivate_runtime_is_rejected(self):
+        self.runtime.chmod(0o755)
+        try:
+            result = self.command(['--list'])
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('private directory', result.stderr)
+        finally:
+            self.runtime.chmod(0o700)
+
+    def test_symlink_storage_directory_is_rejected(self):
+        moved = self.root / 'moved-vault'
+        self.vault_dir.rename(moved)
+        self.vault_dir.symlink_to(moved, target_is_directory=True)
+        result = self.command(['--list'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('not a symlink', result.stderr)
+
+    def test_protocol_worker_saturation_recovers(self):
+        self.unlock(timeout=2)
+        path = next(self.runtime.glob('logpas/*-v3.sock'))
+        clients = []
+        try:
+            for _ in range(8):
+                client = socket.socket(socket.AF_UNIX)
+                client.connect(str(path))
+                client.sendall(b'\x33')
+                clients.append(client)
+            time.sleep(0.2)
+            with socket.socket(socket.AF_UNIX) as overflow:
+                overflow.settimeout(4)
+                overflow.connect(str(path))
+                response = overflow.recv(4096)
+                self.assertIn(b'busy', response)
+        finally:
+            for client in clients:
+                client.close()
+        time.sleep(2.1)
+        self.assertEqual(self.auth(['--list']).finish()[0], 0)
+
+    def test_wrong_password_does_not_replace_an_existing_session(self):
+        self.unlock(timeout=60)
+        code, output = self.auth(['--all'], 'wrong').finish()
+        self.assertEqual(code, 1, output)
+        self.assertIn('legacy-site', self.assert_ok(self.command(['--list'])))
+
+    def test_import_wrong_current_password_preserves_vault_and_backup(self):
+        source = self.root / 'valid.json'
+        source.write_text('{"entries":[]}')
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--enc', str(source)])
+        terminal.expect('Current master password: ', timeout=90)
+        terminal.send('wrong')
+        terminal.expect('New master password: ')
+        terminal.send('new')
+        terminal.expect('Repeat new master password: ')
+        terminal.send('new')
+        self.assertEqual(terminal.finish()[0], 1)
+        self.assertEqual(self.vault.read_bytes(), original)
+        self.assertFalse((self.vault_dir / 'vault.enc.bak').exists())
+
+    def test_bulk_import_can_be_reopened_after_serialization_expansion(self):
+        # Find a compact input below the limit whose canonical form grows.
+        maximum = 32 * 1024 * 1024
+        entry = {'site': '', 'login': 'u', 'password': 'p' * 65536}
+        entries = [dict(entry, site=str(i)) for i in range(511)]
+        compact = json.dumps({'entries': entries}, separators=(',', ':'))
+        extra = maximum - 1024 - len(compact)
+        self.assertGreater(extra, 0)
+        entries.append({'site': 'tail', 'login': 'u', 'password': 'p' * min(extra - 50, 65536)})
+        source = self.root / 'near-limit.json'
+        compact = json.dumps({'entries': entries}, separators=(',', ':'))
+        self.assertLess(len(compact), maximum)
+        source.write_text(compact)
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--enc', str(source)])
+        terminal.expect('Current master password: ', timeout=90)
+        terminal.send(base.MASTER)
+        terminal.expect('New master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Repeat new master password: ')
+        terminal.send(base.MASTER)
+        code, output = terminal.finish(timeout=90)
+        if code == 0:
+            self.assert_ok(self.command(['--list']))
+        else:
+            self.assertEqual(code, 1, output)
+            self.assertEqual(self.vault.read_bytes(), original)
+
+
+def save_failure(phase):
+    def test(self):
+        original = self.vault.read_bytes()
+        terminal = self.auth(['--add', 'must-not-commit', 'user', '--no-cache'], LOGPAS_TEST_SAVE_FAULT=phase)
+        code, output = self.finish_entry(terminal)
+        self.assertEqual(code, 1, (phase, output))
+        self.assertEqual(self.vault.read_bytes(), original)
+        self.assertFalse(list(self.vault_dir.glob('vault.tmp.*')))
+        self.assertFalse((self.vault_dir / 'vault.bak.tmp').exists())
+        self.stop_agent()
+        self.assertEqual(self.auth(['--list', '--no-cache']).finish()[0], 0)
+        backup = self.vault_dir / 'vault.enc.bak'
+        if backup.exists():
+            self.assertEqual(backup.read_bytes(), original)
+    return test
+
+
+for phase in ['write-temp', 'sync-temp', 'close-temp', 'link-backup', 'rename-backup', 'sync-backup', 'replace']:
+    setattr(Scenarios, 'test_save_failure_' + phase.replace('-', '_'), save_failure(phase))
+
+
+OPERATIONS = [
+    ['--init'], ['--recover'], ['--passwd'], ['--lock'], ['--enc', 'unused.json'], ['--dec'],
+    ['--add', 'site', 'user'], ['--upd', 'site', 'user'], ['--del', 'site'], ['--show', 'site'],
+    ['--cp', 'site'], ['--cl', 'site'], ['--srch', 'site'], ['--all'], ['--list'], ['--gen', '12'], ['--ver'],
+]
+
+
+def conflicting_commands(first, second):
+    def test(self):
+        original = self.vault.read_bytes()
+        result = self.command(first + second)
+        self.assertEqual(result.returncode, 1, (first, second, result.stdout, result.stderr))
+        self.assertEqual(self.vault.read_bytes(), original)
+        self.assertFalse(list(self.runtime.iterdir()))
+    return test
+
+
+for first, second in itertools.combinations(OPERATIONS, 2):
+    name = 'test_conflict_' + first[0][2:].replace('-', '_') + '_' + second[0][2:].replace('-', '_')
+    setattr(Scenarios, name, conflicting_commands(first, second))
+
+
+def invalid_cli(args):
+    def test(self):
+        original = self.vault.read_bytes()
+        result = self.command(args)
+        self.assertEqual(result.returncode, 1, (args, result.stdout, result.stderr))
+        self.assertEqual(self.vault.read_bytes(), original)
+    return test
+
+
+INVALID_CLI = [
+    ['--unknown'], ['--lis'], ['--list', 'stray'], ['--timeout', '1'], ['--no-cache'],
+    ['--add'], ['--add', 'one'], ['--add', 'a', 'b', 'c'], ['--add', '', 'u'], ['--add', 's', ''],
+    ['--upd', 's'], ['--show'], ['--cp'], ['--cl'], ['--del'], ['--enc'], ['--srch'],
+    ['--gen', 'abc'], ['--gen', '0'], ['--gen', '-1'], ['--gen', '4097'], ['--gen', '2147483648'],
+    ['--list', '--list'], ['--show', 's', '--show', 't'],
+] + [['--list', '--timeout', value] for value in ['', '-1', '3601', '1.5', 'abc', '+1', ' 1', '99999999999999999999999']]
+for index, args in enumerate(INVALID_CLI):
+    setattr(Scenarios, 'test_invalid_cli_{:02d}'.format(index), invalid_cli(args))
+
+
+def unsafe_path(target_name, kind):
+    def test(self):
+        target = self.vault_dir / target_name
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        marker = self.root / 'external-marker'
+        marker.write_bytes(b'unchanged-marker')
+        if kind == 'symlink':
+            target.symlink_to(marker)
+        elif kind == 'directory':
+            target.mkdir()
+        else:
+            os.mkfifo(target)
+        start = time.monotonic()
+        if target_name == 'vault.lock':
+            code, output = self.auth(['--list', '--no-cache']).finish()
+            self.assertEqual(code, 1, output)
+            self.assertIn('cannot open vault lock', output)
+        else:
+            result = self.command(['--list'])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('regular file', result.stderr)
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(marker.read_bytes(), b'unchanged-marker')
+    return test
+
+
+for target in ['vault.enc', 'vault.enc.bak', 'vault.lock']:
+    for kind in ['symlink', 'directory', 'fifo']:
+        setattr(Scenarios, 'test_unsafe_' + target.replace('.', '_') + '_' + kind, unsafe_path(target, kind))
+
+
+def damaged_vault(kind):
+    def test(self):
+        original = self.vault.read_bytes()
+        if kind == 'empty':
+            damaged = b''
+        elif kind.startswith('truncate_'):
+            damaged = original[:int(kind.split('_')[1])]
+        elif kind == 'oversize':
+            with self.vault.open('wb') as output:
+                output.truncate(32 * 1024 * 1024 + 1)
+            damaged = None
+        else:
+            damaged = bytearray(original)
+            index = {'magic': 0, 'salt': 7, 'nonce': 23, 'tag': 35, 'cipher': 51}[kind]
+            damaged[index] ^= 1
+        if damaged is not None:
+            self.vault.write_bytes(damaged)
+        before = self.vault.stat()
+        terminal = self.auth(['--list', '--no-cache'])
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.vault.stat().st_size, before.st_size)
+        self.assertEqual(self.vault.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertFalse((self.vault_dir / 'vault.enc.bak').exists())
+    return test
+
+
+for kind in ['empty', 'truncate_6', 'truncate_7', 'truncate_23', 'truncate_35', 'truncate_50', 'truncate_51',
+             'magic', 'salt', 'nonce', 'tag', 'cipher', 'oversize']:
+    setattr(Scenarios, 'test_damaged_' + kind, damaged_vault(kind))
+
+
+def interrupted_prompt(stage, requested_signal):
+    def test(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        if stage == 'entry':
+            terminal = self.terminal(['--add', 'interrupted', 'user'])
+            terminal.expect('Entry password: ')
+        elif stage == 'repeat_entry':
+            terminal = self.terminal(['--add', 'interrupted', 'user'])
+            terminal.expect('Entry password: ')
+            terminal.send('secret')
+            terminal.expect('Repeat entry password: ')
+        elif stage == 'new_master':
+            terminal = self.auth(['--passwd'])
+            terminal.expect('New master password: ')
+        else:
+            terminal = self.auth(['--del', 'legacy-site'])
+            terminal.expect('Repeat master password: ')
+        self.assertFalse(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
+        terminal.process.send_signal(requested_signal)
+        self.assertEqual(terminal.process.wait(timeout=5), 128 + requested_signal)
+        self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
+        terminal.finish()
+        self.assertEqual(self.vault.read_bytes(), original)
+    return test
+
+
+for stage in ['entry', 'repeat_entry', 'new_master', 'repeat_delete']:
+    for requested_signal in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+        setattr(Scenarios, 'test_interrupt_' + stage + '_' + str(requested_signal), interrupted_prompt(stage, requested_signal))
+
+
+def load_tests(loader, tests, pattern):
+    # Inherited baseline tests are run separately through CTest.
+    return unittest.TestSuite(Scenarios(name) for name in sorted(Scenarios.__dict__) if name.startswith('test_'))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

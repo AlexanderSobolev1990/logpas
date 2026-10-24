@@ -2,9 +2,11 @@
 #include "entry.hpp"
 #include <vector>
 #include <string>
+#include <cstddef>
 
 class Vault {
 public:
+    static constexpr std::size_t MAX_ENTRIES = 10000;
     void parse_json(SecretBytes& json);
     SecretBytes dump_json() const;
     void add(const Entry& e);

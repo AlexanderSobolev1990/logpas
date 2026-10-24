@@ -112,7 +112,7 @@ if(BUILD_TESTING)
         target_link_libraries(logpas_test PRIVATE Threads::Threads ${LOGPAS_OPENSSL_CRYPTO}
             ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB})
         set_property(TARGET logpas_test APPEND_STRING PROPERTY LINK_FLAGS
-            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync")
+            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync -Wl,--wrap=write -Wl,--wrap=link -Wl,--wrap=close")
         add_test(NAME logpas_regressions
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test> --quick)
         add_test(NAME logpas_clipboard_timer

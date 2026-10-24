@@ -52,8 +52,8 @@ class Terminal:
     def send(self, text):
         os.write(self.master, text.encode() + b'\n')
 
-    def finish(self):
-        code = self.process.wait(timeout=15)
+    def finish(self, timeout=15):
+        code = self.process.wait(timeout=timeout)
         while select.select([self.master], [], [], 0)[0]:
             try:
                 data = os.read(self.master, 65536)
@@ -97,6 +97,10 @@ else:
         self.env = os.environ.copy()
         self.env.update(LOGPAS_TEST_HOME=str(self.root), LOGPAS_TEST_RUNTIME=str(self.runtime),
                         PATH=str(fakebin) + os.pathsep + self.env.get('PATH', ''), DISPLAY=':logpas-test')
+        # The daemon redirects stderr to /dev/null. Persist sanitizer findings
+        # in this fixture so a background-only error cannot pass unnoticed.
+        self.env['ASAN_OPTIONS'] = self.env.get('ASAN_OPTIONS', '') + ':abort_on_error=1:log_path=' + str(self.root / 'asan')
+        self.env['UBSAN_OPTIONS'] = self.env.get('UBSAN_OPTIONS', '') + ':halt_on_error=1:print_stacktrace=1:log_path=' + str(self.root / 'ubsan')
         for name in ['WAYLAND_DISPLAY', 'LOGPAS_CACHE_SECONDS', 'LOGPAS_TEST_CRASH_AT', 'LOGPAS_TEST_READ_ERROR', 'LOGPAS_TEST_SYNC_ERROR']:
             self.env.pop(name, None)
         self.terminals = []
@@ -105,11 +109,22 @@ else:
         for terminal in self.terminals:
             if terminal.process.poll() is None:
                 terminal.process.send_signal(signal.SIGTERM)
-                terminal.process.wait(timeout=5)
+                try:
+                    terminal.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    terminal.process.kill()
+                    terminal.process.wait(timeout=5)
                 os.close(terminal.master)
                 os.close(terminal.slave)
         self.stop_agent()
+        reports = []
+        for pattern in ['asan.*', 'ubsan.*']:
+            for report in self.root.glob(pattern):
+                data = report.read_text(errors='replace')
+                if data:
+                    reports.append(data)
         self.temp.cleanup()
+        self.assertFalse(reports, '\n'.join(reports))
 
     def stop_agent(self):
         # Identify only sockets in this test's private runtime directory.
@@ -149,12 +164,12 @@ else:
         code, output = self.auth(['--list', '--timeout', str(timeout)]).finish()
         self.assertEqual(code, 0, output)
 
-    def finish_entry(self, terminal, password='new-secret'):
+    def finish_entry(self, terminal, password='new-secret', timeout=15):
         terminal.expect('Entry password: ')
         terminal.send(password)
         terminal.expect('Repeat entry password: ')
         terminal.send(password)
-        return terminal.finish()
+        return terminal.finish(timeout=timeout)
 
     def rpc(self, command, ticket=0, authenticated=False, fields=None, timeout=120):
         fields = fields or [b''] * 6

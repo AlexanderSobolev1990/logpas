@@ -47,6 +47,7 @@ void validate(const Entry& e) {
 void Vault::add(const Entry& e) {
     validate(e);
     if (find(e.site)) throw std::runtime_error("duplicate site");
+    if (entries.size() >= MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
     entries.push_back(e);
 }
 bool Vault::update(const Entry& e) {
@@ -96,7 +97,7 @@ void Vault::parse_json(SecretBytes& json) {
     if (root.size() != 1 || root.front().first != "entries")
         throw std::runtime_error("vault must contain exactly one entries field");
     const auto& array = root.get_child("entries");
-    if (array.size() > 10000) throw std::runtime_error("vault exceeds 10000 records");
+    if (array.size() > MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
     // Older LOGPAS versions serialize an empty array as an empty string.
     if (!array.data().empty()) throw std::runtime_error("invalid entries array");
     for (const auto& item : array) {
@@ -119,6 +120,7 @@ void Vault::parse_json(SecretBytes& json) {
     entries.swap(parsed);
 }
 SecretBytes Vault::dump_json() const {
+    if (entries.size() > MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
     if (entries.empty()) { SecretBytes empty; empty.append("{\"entries\":[]}\n", 15); return empty; }
     boost::property_tree::ptree root;
     TreeGuard guard{root};

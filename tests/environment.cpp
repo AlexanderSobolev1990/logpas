@@ -8,11 +8,27 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <atomic>
+#include <cstdio>
 extern "C" char* __real_getenv(const char*);
 extern "C" int __real_rename(const char*, const char*);
 extern "C" int __real_open(const char*, int, ...);
 extern "C" int __real_fsync(int);
+extern "C" ssize_t __real_write(int, const void*, size_t);
+extern "C" int __real_link(const char*, const char*);
+extern "C" int __real_close(int);
 static std::atomic<bool> replaced{false};
+static bool save_fault(const char* phase) {
+    const char* fault = __real_getenv("LOGPAS_TEST_SAVE_FAULT");
+    return fault && std::strcmp(fault, phase) == 0;
+}
+static bool temporary_vault(int fd) {
+    char descriptor[64], path[4096];
+    std::snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
+    const ssize_t size = readlink(descriptor, path, sizeof(path) - 1);
+    if (size < 0) return false;
+    path[size] = '\0';
+    return std::strstr(path, "/vault.tmp.") != nullptr;
+}
 extern "C" char* __wrap_getenv(const char* name) {
     const char* replacement = nullptr;
     if (std::strcmp(name, "HOME") == 0) replacement = "LOGPAS_TEST_HOME";
@@ -24,6 +40,10 @@ extern "C" char* __wrap_getenv(const char* name) {
     return __real_getenv(name);
 }
 extern "C" int __wrap_rename(const char* source, const char* destination) {
+    if ((save_fault("rename-backup") && std::strstr(source, "/vault.bak.tmp")) ||
+        (save_fault("replace") && std::strstr(source, "/vault.tmp."))) {
+        errno = EIO; return -1;
+    }
     const char* fault = __real_getenv("LOGPAS_TEST_CRASH_AT");
     if (fault && std::strcmp(fault, "before-replace") == 0 && std::strstr(source, "/vault.tmp.")) _exit(77);
     const int result = __real_rename(source, destination);
@@ -33,10 +53,28 @@ extern "C" int __wrap_rename(const char* source, const char* destination) {
 }
 extern "C" int __wrap_fsync(int fd) {
     struct stat st{};
+    if (save_fault("sync-temp") && temporary_vault(fd)) { errno = EIO; return -1; }
+    if (save_fault("sync-backup") && !replaced && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EIO; return -1;
+    }
     if (__real_getenv("LOGPAS_TEST_SYNC_ERROR") && replaced && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
         errno = EIO; return -1;
     }
     return __real_fsync(fd);
+}
+extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size) {
+    if (save_fault("write-temp") && temporary_vault(fd)) { errno = ENOSPC; return -1; }
+    return __real_write(fd, data, size);
+}
+extern "C" int __wrap_link(const char* source, const char* destination) {
+    if (save_fault("link-backup") && std::strstr(destination, "/vault.bak.tmp")) { errno = EIO; return -1; }
+    return __real_link(source, destination);
+}
+extern "C" int __wrap_close(int fd) {
+    const bool fail = save_fault("close-temp") && temporary_vault(fd);
+    const int result = __real_close(fd);
+    if (fail) { errno = EIO; return -1; }
+    return result;
 }
 extern "C" int __wrap_open(const char* path, int flags, ...) {
     mode_t mode = 0;
