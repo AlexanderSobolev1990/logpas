@@ -1,202 +1,110 @@
 #include "vault.hpp"
-#include "crypto.hpp"
-#include "fs.hpp"
-#include "secure_memory.hpp"
-
-#include <sstream>
-#include <stdexcept>
-
-#include <sodium.h>
-
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <set>
+#include <streambuf>
+#include <stdexcept>
 
-
-void Vault::add(const Entry& e) {
-    for (const auto& x : entries) {
-        if (x.site == e.site) {
-            throw std::runtime_error("duplicate site");
-        }
+namespace {
+void wipe_tree(boost::property_tree::ptree& tree) {
+    for (auto& item : tree) wipe_tree(item.second);
+    secure_clear(tree.data());
+}
+struct TreeGuard {
+    boost::property_tree::ptree& tree;
+    ~TreeGuard() { wipe_tree(tree); }
+};
+class InputBuffer : public std::streambuf {
+public:
+    explicit InputBuffer(std::string& data) {
+        if (!data.empty()) setg(&data[0], &data[0], &data[0] + data.size());
     }
-
+};
+class OutputBuffer : public std::streambuf {
+public:
+    explicit OutputBuffer(std::string& data) : data_(data) {}
+protected:
+    int_type overflow(int_type c) override {
+        if (!traits_type::eq_int_type(c, traits_type::eof())) data_.push_back(traits_type::to_char_type(c));
+        return traits_type::not_eof(c);
+    }
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        data_.append(data, static_cast<size_t>(size)); return size;
+    }
+private:
+    std::string& data_;
+};
+void validate(const Entry& e) {
+    if (e.site.empty() || e.login.empty() || e.password.empty())
+        throw std::runtime_error("site, login and password must not be empty");
+}
+}
+void Vault::add(const Entry& e) {
+    validate(e);
+    if (find(e.site)) throw std::runtime_error("duplicate site");
     entries.push_back(e);
 }
-
-
 bool Vault::update(const Entry& e) {
-    for (auto& x : entries) {
-        if (x.site == e.site) {
-            x = e;
-            return true;
-        }
-    }
-
+    validate(e);
+    for (auto& x : entries) if (x.site == e.site) { x = e; return true; }
     return false;
 }
-
-
 bool Vault::remove(const std::string& site) {
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->site == site) {
-            entries.erase(it);
-            return true;
-        }
-    }
-
+    for (auto it = entries.begin(); it != entries.end(); ++it)
+        if (it->site == site) { entries.erase(it); return true; }
     return false;
 }
-
-
-Entry* Vault::find(const std::string& site) {
-    for (auto& e : entries) {
-        if (e.site == site) {
-            return &e;
-        }
-    }
-
+const Entry* Vault::find(const std::string& site) const {
+    for (const auto& e : entries) if (e.site == site) return &e;
     return nullptr;
 }
-
-
-std::vector<Entry> Vault::search(const std::string& q) const {
-    std::vector<Entry> result;
-
-    for (const auto& e : entries) {
-        if (e.site.find(q) != std::string::npos) {
-            result.push_back(e);
-        }
-    }
-
+std::vector<std::string> Vault::search_sites(const std::string& q) const {
+    std::vector<std::string> result;
+    for (const auto& e : entries) if (e.site.find(q) != std::string::npos) result.push_back(e.site);
     return result;
 }
-
-
-std::string Vault::dump_json() const {
-    try {
-        boost::property_tree::ptree root;
-        boost::property_tree::ptree array;
-
-        for (const auto& e : entries) {
-            if (e.site.empty()) {
-                throw std::runtime_error("empty 'site' field");
-            }
-
-            if (e.login.empty()) {
-                throw std::runtime_error("empty 'login' field");
-            }
-
-            if (e.password.empty()) {
-                throw std::runtime_error("empty 'password' field");
-            }
-
-            boost::property_tree::ptree item;
-
-            item.put("site", e.site);
-            item.put("login", e.login);
-            item.put("password", e.password);
-
-            array.push_back(std::make_pair("", item));
-        }
-
-        root.add_child("entries", array);
-
-        std::ostringstream ss;
-
-        boost::property_tree::write_json(ss, root, true);
-
-        if (!ss.good()) {
-            throw std::runtime_error("json serialization failed");
-        }
-
-        return ss.str();
-    }
-    catch (const std::exception& e) {
-        throw std::runtime_error(
-            std::string("vault json build failed: ") + e.what()
-        );
-    }
-}
-
-
-bool Vault::save(const std::string& password) {
-    auto salt = make_salt();
-    auto key = derive_key(password, salt);
-    SecureBufferGuard key_guard(key);
-
-    std::vector<unsigned char> nonce;
-    std::vector<unsigned char> tag;
-
-    std::string plain = dump_json();
-    SecureStringGuard plain_guard(plain);
-
-    auto cipher = encrypt_data(plain, key, nonce, tag);
-
-    return write_vault(salt, nonce, tag, cipher);
-}
-
-
-bool Vault::load(const std::string& password) {
-    std::vector<unsigned char> salt;
-    std::vector<unsigned char> nonce;
-    std::vector<unsigned char> tag;
-    std::vector<unsigned char> cipher;
-
-    if (!read_vault(salt, nonce, tag, cipher)) {
-        entries.clear();
-        return true;
-    }
-
-    auto key = derive_key(password, salt);
-    SecureBufferGuard key_guard(key);
-
-    return load_with_key(key);
-}
-
-
-bool Vault::load_with_key(const std::vector<unsigned char>& key) {
-    std::vector<unsigned char> salt;
-    std::vector<unsigned char> nonce;
-    std::vector<unsigned char> tag;
-    std::vector<unsigned char> cipher;
-
-    if (!read_vault(salt, nonce, tag, cipher)) {
-        entries.clear();
-        return true;
-    }
-
-    std::string json;
-    SecureStringGuard json_guard(json);
-
-    json = decrypt_data(cipher, key, nonce, tag);
-
-    std::stringstream ss(json);
-
+void Vault::parse_json(std::string& json) {
     boost::property_tree::ptree root;
-    boost::property_tree::read_json(ss, root);
-
-    entries.clear();
-
-    for (const auto& item : root.get_child("entries")) {
+    TreeGuard guard{root};
+    InputBuffer buffer(json);
+    std::istream input(&buffer);
+    boost::property_tree::read_json(input, root);
+    std::vector<Entry> parsed;
+    std::set<std::string> sites;
+    const auto& array = root.get_child("entries");
+    // Older LOGPAS versions serialize an empty array as an empty string.
+    if (!array.data().empty()) throw std::runtime_error("invalid entries array");
+    for (const auto& item : array) {
+        if (!item.first.empty()) throw std::runtime_error("invalid entries array");
         Entry e;
-
-        e.site = item.second.get<std::string>("site");
-        e.login = item.second.get<std::string>("login");
-        e.password = item.second.get<std::string>("password");
-
-        if (e.site.empty()) {
-            throw std::runtime_error("empty 'site' field");
-        }
-
-        if (e.login.empty()) {
-            throw std::runtime_error("empty 'login' field");
-        }
-
-        if (e.password.empty()) {
-            throw std::runtime_error("empty 'password' field");
-        }
-
-        entries.push_back(e);
+        e.site = item.second.get_child("site").data();
+        e.login = item.second.get_child("login").data();
+        e.password = item.second.get_child("password").data();
+        validate(e);
+        if (!sites.insert(e.site).second) throw std::runtime_error("duplicate site");
+        parsed.push_back(e);
     }
-
-    return true;
+    entries.swap(parsed);
+}
+std::string Vault::dump_json() const {
+    if (entries.empty()) return "{\"entries\":[]}\n";
+    boost::property_tree::ptree root;
+    TreeGuard guard{root};
+    boost::property_tree::ptree array;
+    TreeGuard array_guard{array};
+    for (const auto& e : entries) {
+        boost::property_tree::ptree item;
+        TreeGuard item_guard{item};
+        item.put("site", e.site); item.put("login", e.login); item.put("password", e.password);
+        array.push_back(std::make_pair("", item));
+    }
+    root.add_child("entries", array);
+    std::string result;
+    OutputBuffer buffer(result);
+    std::ostream output(&buffer);
+    try {
+        boost::property_tree::write_json(output, root, true);
+        if (!output.good()) throw std::runtime_error("json serialization failed");
+    } catch (...) { secure_clear(result); throw; }
+    return result;
 }

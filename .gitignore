@@ -1,5 +1,6 @@
 /bin
 /build
+__pycache__/
 /doc/html
 /doc/latex
 /doc/man

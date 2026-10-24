@@ -3,277 +3,191 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sodium.h>
+#include <cerrno>
 #include <cstring>
 #include <cstdlib>
-#include <cerrno>
+#include <cstdint>
 #include <stdexcept>
-#include <string>
-#include <sodium.h>
 
-static const char MAGIC[] = "LPASS01";
-
-std::string storage_dir() {
-    const char* home = getenv("HOME");
-
-    if (home == nullptr || home[0] == '\0') {
-        throw std::runtime_error("HOME environment variable is not set");
-    }
-
-    return std::string(home) + "/.logpas";
-}
-
-static std::string vault() { return storage_dir() + "/vault.enc"; }
-static std::string tempf() { return storage_dir() + "/vault.tmp"; }
-static std::string lockf() { return storage_dir() + "/vault.lock"; }
-
+namespace {
+constexpr size_t MAX_VAULT_SIZE = 32 * 1024 * 1024;
+const char MAGIC[] = "LPASS01";
 class FileDescriptor {
 public:
-    explicit FileDescriptor(int fd = -1) : fd(fd) {}
-
-    ~FileDescriptor() {
-        if (fd >= 0) {
-            close(fd);
-        }
+    explicit FileDescriptor(int fd) : fd_(fd) {}
+    ~FileDescriptor() { if (fd_ >= 0) close(fd_); }
+    int get() const { return fd_; }
+    void finish() {
+        const int fd = fd_; fd_ = -1;
+        if (close(fd) != 0) throw std::runtime_error("cannot close vault file");
     }
-
     FileDescriptor(const FileDescriptor&) = delete;
     FileDescriptor& operator=(const FileDescriptor&) = delete;
-
-    FileDescriptor(FileDescriptor&& other) noexcept : fd(other.fd) {
-        other.fd = -1;
-    }
-
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept {
-        if (this != &other) {
-            if (fd >= 0) {
-                close(fd);
-            }
-
-            fd = other.fd;
-            other.fd = -1;
-        }
-
-        return *this;
-    }
-
-    int get() const { return fd; }
-
-    int release() {
-        int old = fd;
-        fd = -1;
-        return old;
-    }
-
 private:
-    int fd;
+    int fd_;
 };
-
-static void close_checked(FileDescriptor& file, const char* message) {
-    int fd = file.release();
-
-    if (fd >= 0 && close(fd) != 0) {
-        throw std::runtime_error(message);
+class TemporaryPath {
+public:
+    explicit TemporaryPath(std::string name) : path(std::move(name)) {}
+    ~TemporaryPath() { unlink(path.c_str()); }
+    std::string path;
+};
+std::string vault_path(bool backup = false) {
+    return storage_dir() + (backup ? "/vault.enc.bak" : "/vault.enc");
+}
+void check_regular(const struct stat& st) {
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid())
+        throw std::runtime_error("vault file must be a regular file owned by the current user");
+}
+VaultStamp stamp_of(const struct stat& st) {
+    const std::uint64_t fields[] = {
+        static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
+        static_cast<std::uint64_t>(st.st_size), static_cast<std::uint64_t>(st.st_mtim.tv_sec),
+        static_cast<std::uint64_t>(st.st_mtim.tv_nsec), static_cast<std::uint64_t>(st.st_ctim.tv_sec),
+        static_cast<std::uint64_t>(st.st_ctim.tv_nsec)
+    };
+    VaultStamp stamp{};
+    crypto_generichash(stamp.data(), stamp.size(),
+        reinterpret_cast<const unsigned char*>(fields), sizeof(fields), nullptr, 0);
+    return stamp;
+}
+void write_all(int fd, const void* data, size_t size) {
+    const auto* ptr = static_cast<const unsigned char*>(data);
+    while (size) {
+        const ssize_t n = write(fd, ptr, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("cannot write vault file");
+        ptr += n; size -= static_cast<size_t>(n);
     }
 }
-
-static void lock_file(int fd, int operation) {
-    while (flock(fd, operation) != 0) {
-        if (errno != EINTR) {
-            throw std::runtime_error("cannot lock vault");
-        }
+void read_exact(int fd, void* data, size_t size) {
+    auto* ptr = static_cast<unsigned char*>(data);
+    while (size) {
+        const ssize_t n = read(fd, ptr, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("truncated or unreadable vault file");
+        ptr += n; size -= static_cast<size_t>(n);
     }
 }
-
-static FileDescriptor open_lock(int operation) {
-    FileDescriptor lock_fd(open(lockf().c_str(), O_RDWR | O_CREAT, 0600));
-
-    if (lock_fd.get() < 0) {
-        throw std::runtime_error("cannot open vault lock");
-    }
-
-    lock_file(lock_fd.get(), operation);
-    return lock_fd;
-}
-
-static void write_all(int fd, const void* data, size_t size,
-                      const char* message) {
-    const unsigned char* ptr = static_cast<const unsigned char*>(data);
-
-    while (size > 0) {
-        ssize_t n = ::write(fd, ptr, size);
-
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-
-            throw std::runtime_error(message);
-        }
-
-        if (n == 0) {
-            throw std::runtime_error(message);
-        }
-
-        ptr += n;
-        size -= static_cast<size_t>(n);
-    }
-}
-
-static void read_exact(int fd, void* data, size_t size, const char* message) {
-    unsigned char* ptr = static_cast<unsigned char*>(data);
-
-    while (size > 0) {
-        ssize_t n = ::read(fd, ptr, size);
-
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-
-            throw std::runtime_error(message);
-        }
-
-        if (n == 0) {
-            throw std::runtime_error(message);
-        }
-
-        ptr += n;
-        size -= static_cast<size_t>(n);
-    }
-}
-
-static void fsync_dir() {
-    FileDescriptor dir_fd(open(storage_dir().c_str(), O_RDONLY | O_DIRECTORY));
-
-    if (dir_fd.get() < 0) {
-        throw std::runtime_error("cannot open vault directory");
-    }
-
-    if (fsync(dir_fd.get()) != 0) {
+void sync_directory() {
+    FileDescriptor fd(open(storage_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (fd.get() < 0 || fsync(fd.get()) != 0)
         throw std::runtime_error("cannot sync vault directory");
-    }
 }
-
+}
+std::string storage_dir() {
+    const char* user_dir = std::getenv("HOME");
+    if (!user_dir || !*user_dir) throw std::runtime_error("HOME environment variable is not set");
+    return std::string(user_dir) + "/.logpas";
+}
 void ensure_storage() {
     const std::string dir = storage_dir();
-
-    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
         throw std::runtime_error("cannot create vault directory");
+    FileDescriptor fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat st{};
+    if (fd.get() < 0 || fstat(fd.get(), &st) != 0 || st.st_uid != getuid())
+        throw std::runtime_error("vault directory must be owned by the current user and not a symlink");
+    if (fchmod(fd.get(), 0700) != 0) throw std::runtime_error("cannot secure vault directory");
+}
+bool vault_exists(bool backup) {
+    struct stat st{};
+    if (lstat(vault_path(backup).c_str(), &st) == 0) { check_regular(st); return true; }
+    if (errno == ENOENT) return false;
+    throw std::runtime_error("cannot inspect vault file");
+}
+VaultStamp current_vault_stamp() {
+    struct stat st{};
+    if (lstat(vault_path().c_str(), &st) != 0) throw std::runtime_error("cannot stat vault file");
+    check_regular(st);
+    return stamp_of(st);
+}
+VaultLock::VaultLock(bool exclusive) {
+    ensure_storage();
+    fd_ = open((storage_dir() + "/vault.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat st{};
+    if (fd_ < 0 || fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("cannot open vault lock");
     }
-
-    struct stat st {};
-
-    if (stat(dir.c_str(), &st) != 0) {
-        throw std::runtime_error("cannot stat vault directory");
-    }
-
-    if (!S_ISDIR(st.st_mode)) {
-        throw std::runtime_error("vault path is not a directory");
-    }
-
-    if (chmod(dir.c_str(), 0700) != 0) {
-        throw std::runtime_error("cannot chmod vault directory");
+    while (flock(fd_, exclusive ? LOCK_EX : LOCK_SH) != 0) {
+        const int error = errno;
+        close(fd_); fd_ = -1;
+        throw std::runtime_error(error == EINTR ? "vault lock interrupted" : "cannot lock vault");
     }
 }
-
+VaultLock::~VaultLock() { if (fd_ >= 0) close(fd_); }
 std::vector<unsigned char> make_salt() {
     std::vector<unsigned char> salt(16);
     randombytes_buf(salt.data(), salt.size());
     return salt;
 }
-
-bool write_vault(const std::vector<unsigned char>& salt,
-                 const std::vector<unsigned char>& nonce,
-                 const std::vector<unsigned char>& tag,
-                 const std::vector<unsigned char>& cipher) {
-    ensure_storage();
-
-    FileDescriptor lock_fd = open_lock(LOCK_EX);
-
-    FileDescriptor fd(open(tempf().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
-
+bool read_vault(VaultData& data, bool backup) {
+    FileDescriptor fd(open(vault_path(backup).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (fd.get() < 0) {
-        throw std::runtime_error("cannot open temp vault");
+        if (errno == ENOENT) return false;
+        throw std::runtime_error("cannot open vault file");
     }
-
-    write_all(fd.get(), MAGIC, 7, "write MAGIC failed");
-    write_all(fd.get(), salt.data(), salt.size(), "write salt failed");
-    write_all(fd.get(), nonce.data(), nonce.size(), "write nonce failed");
-    write_all(fd.get(), tag.data(), tag.size(), "write tag failed");
-    write_all(fd.get(), cipher.data(), cipher.size(), "write cipher failed");
-
-    if (fchmod(fd.get(), 0600) != 0) {
-        throw std::runtime_error("chmod temp vault failed");
-    }
-
-    if (fsync(fd.get()) != 0) {
-        throw std::runtime_error("sync temp vault failed");
-    }
-
-    close_checked(fd, "close temp vault failed");
-
-    const std::string vault_path = vault();
-    const std::string backup_path = vault_path + ".bak";
-    const bool had_vault = access(vault_path.c_str(), F_OK) == 0;
-
-    if (had_vault && rename(vault_path.c_str(), backup_path.c_str()) != 0) {
-        throw std::runtime_error("backup vault failed");
-    }
-
-    if (rename(tempf().c_str(), vault_path.c_str()) != 0) {
-        if (had_vault) {
-            rename(backup_path.c_str(), vault_path.c_str());
-        }
-
-        throw std::runtime_error("rename failed");
-    }
-
-    fsync_dir();
-
-    lock_file(lock_fd.get(), LOCK_UN);
-
+    struct stat st{};
+    if (fstat(fd.get(), &st) != 0) throw std::runtime_error("cannot stat vault file");
+    check_regular(st);
+    if (st.st_size < 51 || st.st_size > static_cast<off_t>(MAX_VAULT_SIZE))
+        throw std::runtime_error("invalid vault size");
+    char magic[7]; read_exact(fd.get(), magic, sizeof(magic));
+    if (std::memcmp(magic, MAGIC, sizeof(magic)) != 0) throw std::runtime_error("invalid vault format");
+    data.salt.resize(16); data.nonce.resize(12); data.tag.resize(16);
+    data.cipher.resize(static_cast<size_t>(st.st_size) - 51);
+    read_exact(fd.get(), data.salt.data(), data.salt.size());
+    read_exact(fd.get(), data.nonce.data(), data.nonce.size());
+    read_exact(fd.get(), data.tag.data(), data.tag.size());
+    read_exact(fd.get(), data.cipher.data(), data.cipher.size());
+    data.stamp = stamp_of(st);
     return true;
 }
-
-bool read_vault(std::vector<unsigned char>& salt,
-                std::vector<unsigned char>& nonce,
-                std::vector<unsigned char>& tag,
-                std::vector<unsigned char>& cipher) {
-    ensure_storage();
-
-    FileDescriptor lock_fd = open_lock(LOCK_SH);
-    FileDescriptor fd(open(vault().c_str(), O_RDONLY));
-
-    if (fd.get() < 0) {
-        return false;
+void write_vault(const VaultData& data, bool keep_backup) {
+    if (data.salt.size() != 16 || data.nonce.size() != 12 || data.tag.size() != 16 ||
+        data.cipher.size() > MAX_VAULT_SIZE - 51) throw std::runtime_error("invalid vault data size");
+    std::string pattern = storage_dir() + "/vault.tmp.XXXXXX";
+    std::vector<char> name(pattern.begin(), pattern.end()); name.push_back('\0');
+    FileDescriptor fd(mkstemp(name.data()));
+    if (fd.get() < 0) throw std::runtime_error("cannot create temporary vault");
+    TemporaryPath temporary(name.data());
+    if (fcntl(fd.get(), F_SETFD, FD_CLOEXEC) != 0 || fchmod(fd.get(), 0600) != 0)
+        throw std::runtime_error("cannot secure temporary vault");
+    write_all(fd.get(), MAGIC, 7);
+    write_all(fd.get(), data.salt.data(), data.salt.size());
+    write_all(fd.get(), data.nonce.data(), data.nonce.size());
+    write_all(fd.get(), data.tag.data(), data.tag.size());
+    write_all(fd.get(), data.cipher.data(), data.cipher.size());
+    if (fsync(fd.get()) != 0) throw std::runtime_error("cannot sync temporary vault");
+    fd.finish();
+    if (keep_backup && vault_exists()) {
+        // Preserve the old inode while vault.enc remains available. Each
+        // rename is atomic, and the backup is durable before replacing it.
+        TemporaryPath backup(storage_dir() + "/vault.bak.tmp");
+        if (unlink(backup.path.c_str()) != 0 && errno != ENOENT)
+            throw std::runtime_error("cannot remove stale backup link");
+        if (link(vault_path().c_str(), backup.path.c_str()) != 0 ||
+            rename(backup.path.c_str(), vault_path(true).c_str()) != 0)
+            throw std::runtime_error("cannot back up vault");
+        sync_directory();
     }
-
-    char magic[7];
-    read_exact(fd.get(), magic, 7, "read MAGIC failed");
-
-    if (std::memcmp(magic, MAGIC, 7) != 0) {
-        throw std::runtime_error("invalid vault format");
+    if (rename(temporary.path.c_str(), vault_path().c_str()) != 0)
+        throw std::runtime_error("cannot replace vault");
+    sync_directory();
+}
+void remove_legacy_key_cache() {
+    DIR* dir = opendir(storage_dir().c_str());
+    if (!dir) throw std::runtime_error("cannot inspect legacy key cache");
+    bool ok = true;
+    while (dirent* entry = readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name == "clipboard.key" || name.compare(0, 18, "clipboard.key.tmp.") == 0)
+            if (unlinkat(dirfd(dir), name.c_str(), 0) != 0 && errno != ENOENT) ok = false;
     }
-
-    salt.resize(16);
-    nonce.resize(12);
-    tag.resize(16);
-
-    read_exact(fd.get(), salt.data(), 16, "read salt failed");
-    read_exact(fd.get(), nonce.data(), 12, "read nonce failed");
-    read_exact(fd.get(), tag.data(), 16, "read tag failed");
-
-    char buf[4096];
-    ssize_t n;
-
-    while ((n = ::read(fd.get(), buf, sizeof(buf))) > 0) {
-        cipher.insert(cipher.end(), buf, buf + n);
-    }
-
-    if (n < 0) {
-        throw std::runtime_error("read cipher failed");
-    }
-
-    lock_file(lock_fd.get(), LOCK_UN);
-    return true;
+    closedir(dir);
+    if (!ok) throw std::runtime_error("cannot remove legacy key cache");
 }

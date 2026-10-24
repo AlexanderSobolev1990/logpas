@@ -25,7 +25,7 @@ if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIB)
     message(FATAL_ERROR "libsodium development files were not found")
 endif()
 
-add_executable(logpas
+set(LOGPAS_SOURCES
     src/main.cpp
     src/cli.hpp
     src/cli.cpp
@@ -41,9 +41,13 @@ add_executable(logpas
     src/secure_input.hpp
     src/secure_input.cpp
     src/secure_memory.hpp
+    src/session.hpp
+    src/session.cpp
     src/vault.hpp
     src/vault.cpp
 )
+
+add_executable(logpas ${LOGPAS_SOURCES})
 
 target_include_directories(logpas PRIVATE src)
 target_include_directories(logpas PRIVATE ${SODIUM_INCLUDE_DIR})
@@ -85,3 +89,26 @@ set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_FILE_NAME logpas_v${PROJECT_VERSION}.deb)
 set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
 include(CPack)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_program(PYTHON_EXECUTABLE NAMES python3)
+    if(PYTHON_EXECUTABLE)
+        # The wrapper isolates HOME without changing the developer's HOME or
+        # exposing the real vault. Fault injection is linked only into tests.
+        add_executable(logpas_test ${LOGPAS_SOURCES} tests/environment.cpp)
+        target_include_directories(logpas_test PRIVATE src ${SODIUM_INCLUDE_DIR} ${Boost_INCLUDE_DIRS})
+        target_compile_definitions(logpas_test PRIVATE BOOST_BIND_GLOBAL_PLACEHOLDERS LOGPAS_VERSION="${PROJECT_VERSION}")
+        target_link_libraries(logpas_test PRIVATE Threads::Threads ${LOGPAS_OPENSSL_CRYPTO}
+            ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB})
+        set_property(TARGET logpas_test APPEND_STRING PROPERTY LINK_FLAGS
+            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open")
+        add_test(NAME logpas_regressions
+            COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test> --quick)
+        add_test(NAME logpas_clipboard_timer
+            COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test>
+                Regressions.test_clipboard_deadline_survives_cli_and_preserves_other_selection)
+        set_tests_properties(logpas_regressions PROPERTIES TIMEOUT 120)
+        set_tests_properties(logpas_clipboard_timer PROPERTIES TIMEOUT 90)
+    endif()
+endif()

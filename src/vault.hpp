@@ -5,17 +5,13 @@
 
 class Vault {
 public:
-    bool load(const std::string& password);
-    bool load_with_key(const std::vector<unsigned char>& key);
-    bool save(const std::string& password);
-
+    void parse_json(std::string& json);
+    std::string dump_json() const;
     void add(const Entry& e);
     bool update(const Entry& e);
     bool remove(const std::string& site);
-    Entry* find(const std::string& site);
-    std::vector<Entry> search(const std::string& q) const;
-    std::string dump_json() const;
-
+    const Entry* find(const std::string& site) const;
+    std::vector<std::string> search_sites(const std::string& q) const;
 private:
     std::vector<Entry> entries;
 };

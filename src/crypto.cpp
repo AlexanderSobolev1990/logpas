@@ -33,9 +33,11 @@ static void check_evp(int ok, const char* message) {
     }
 }
 
-std::vector<unsigned char> derive_key(const std::string& pass,
+SecureKey derive_key(const std::string& pass,
                                       const std::vector<unsigned char>& salt) {
-    std::vector<unsigned char> key(32);
+    if (salt.size() != crypto_pwhash_SALTBYTES) throw std::runtime_error("invalid salt size");
+    SecureKey key;
+    key.allocate();
     if (crypto_pwhash(key.data(), key.size(), pass.c_str(), pass.size(),
                       salt.data(),
                       crypto_pwhash_OPSLIMIT_MODERATE,
@@ -47,9 +49,10 @@ std::vector<unsigned char> derive_key(const std::string& pass,
 }
 
 std::vector<unsigned char> encrypt_data(const std::string& data,
-                                        const std::vector<unsigned char>& key,
+                                        const SecureKey& key,
                                         std::vector<unsigned char>& nonce,
                                         std::vector<unsigned char>& tag) {
+    if (key.size() != 32) throw std::runtime_error("invalid encryption key size");
     if (data.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("input too large to encrypt");
     }
@@ -96,15 +99,17 @@ std::vector<unsigned char> encrypt_data(const std::string& data,
 }
 
 std::string decrypt_data(const std::vector<unsigned char>& cipher,
-                         const std::vector<unsigned char>& key,
+                         const SecureKey& key,
                          const std::vector<unsigned char>& nonce,
                          const std::vector<unsigned char>& tag) {
+    if (key.size() != 32 || nonce.size() != 12 || tag.size() != 16)
+        throw std::runtime_error("invalid decryption parameters");
     if (cipher.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("input too large to decrypt");
     }
 
     EvpCipherContext ctx;
-    std::vector<unsigned char> out(cipher.size());
+    std::vector<unsigned char> out(cipher.size() + 16);
     SecureBufferGuard out_guard(out);
     int len = 0, total = 0;
 

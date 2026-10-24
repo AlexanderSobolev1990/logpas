@@ -4,6 +4,40 @@
 
 #include <string>
 #include <vector>
+#include <stdexcept>
+#include <utility>
+
+// A key never lives in a resizable std::vector. Refuse to cache it if the
+// operating system cannot lock its guarded allocation in RAM.
+class SecureKey {
+public:
+    SecureKey() = default;
+    ~SecureKey() { reset(); }
+    SecureKey(const SecureKey&) = delete;
+    SecureKey& operator=(const SecureKey&) = delete;
+    SecureKey(SecureKey&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+    SecureKey& operator=(SecureKey&& other) noexcept {
+        if (this != &other) { reset(); ptr_ = other.ptr_; other.ptr_ = nullptr; }
+        return *this;
+    }
+    void allocate() {
+        reset();
+        ptr_ = static_cast<unsigned char*>(sodium_malloc(32));
+        if (!ptr_) throw std::runtime_error("cannot allocate protected key memory");
+        if (sodium_mlock(ptr_, 32) != 0) {
+            reset();
+            throw std::runtime_error("cannot lock key memory; check the memlock limit");
+        }
+        sodium_memzero(ptr_, 32);
+    }
+    void reset() { if (ptr_) { sodium_free(ptr_); ptr_ = nullptr; } }
+    unsigned char* data() { return ptr_; }
+    const unsigned char* data() const { return ptr_; }
+    size_t size() const { return ptr_ ? 32 : 0; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+private:
+    unsigned char* ptr_ = nullptr;
+};
 
 inline void secure_clear(std::string& value) {
     if (!value.empty()) {
