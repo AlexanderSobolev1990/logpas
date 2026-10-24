@@ -19,6 +19,10 @@
 #include <memory>
 #include <vector>
 
+#ifndef LOGPAS_VERSION
+#define LOGPAS_VERSION "unknown"
+#endif
+
 namespace {
 using Clock = std::chrono::steady_clock;
 using Fd = OwnedFd;
@@ -55,6 +59,9 @@ std::string socket_path() {
         const char* value = std::getenv(name);
         if (value) identity += value;
     }
+    // An updated client must execute vault operations in its own agent,
+    // rather than keep an older service implementation alive indefinitely.
+    identity.push_back('\0'); identity += LOGPAS_VERSION;
     unsigned char hash[16];
     crypto_generichash(hash, sizeof(hash), reinterpret_cast<const unsigned char*>(identity.data()), identity.size(), nullptr, 0);
     char hex[33]; sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));

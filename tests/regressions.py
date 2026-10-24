@@ -16,6 +16,7 @@ import termios
 import time
 import unittest
 import random
+import fcntl
 
 APP = str(Path(sys.argv.pop(1)).resolve())
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -23,12 +24,16 @@ MASTER = 'legacy-master'
 
 
 class Terminal:
-    def __init__(self, args, env):
+    def __init__(self, args, env, controlling=False):
         self.master, self.slave = pty.openpty()
+        self.attributes = termios.tcgetattr(self.slave)
         self.output = b''
         self.position = 0
+        def acquire_terminal():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         self.process = subprocess.Popen([APP] + args, stdin=self.slave, stdout=self.slave,
-                                        stderr=self.slave, env=env, start_new_session=True)
+                                        stderr=self.slave, env=env, start_new_session=True,
+                                        preexec_fn=acquire_terminal if controlling else None)
 
     def expect(self, text, timeout=15):
         expected = text.encode()
@@ -50,7 +55,12 @@ class Terminal:
                 raise AssertionError(f'process exited before {text!r}: {self.output!r}')
 
     def send(self, text):
-        os.write(self.master, text.encode() + b'\n')
+        self.send_bytes(text.encode() + b'\n')
+
+    def send_bytes(self, data):
+        remaining = memoryview(data)
+        while remaining:
+            remaining = remaining[os.write(self.master, remaining):]
 
     def finish(self, timeout=15):
         code = self.process.wait(timeout=timeout)

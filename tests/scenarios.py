@@ -608,41 +608,40 @@ else:
 
     def test_entry_input_4096_bytes_without_terminal_truncation(self):
         self.unlock()
-        terminal = self.terminal(['--add', 'max-input', 'user'])
-        terminal.expect('Entry password: ')
-        # Linux canonical TTY input truncates at 4095 bytes before the newline.
-        # Disable only canonical buffering to reach the application's own limit.
-        attributes = termios.tcgetattr(terminal.slave)
-        attributes[3] &= ~termios.ICANON
-        attributes[6][termios.VMIN] = 1
-        attributes[6][termios.VTIME] = 0
-        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
-        terminal.send('p' * 4096)
-        terminal.expect('Repeat entry password: ')
-        # Each prompt restores its own saved terminal attributes on exit.
-        attributes = termios.tcgetattr(terminal.slave)
-        attributes[3] &= ~termios.ICANON
-        attributes[6][termios.VMIN] = 1
-        attributes[6][termios.VTIME] = 0
-        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
-        terminal.send('p' * 4096)
-        code, output = terminal.finish()
-        self.assertEqual(code, 0, output)
-        self.assertEqual(self.assert_ok(self.command(['--show', 'max-input'])), 'user\n' + 'p' * 4096 + '\n')
+        for length in [4095, 4096]:
+            site = 'max-input-' + str(length)
+            terminal = self.terminal(['--add', site, 'user'])
+            terminal.expect('Entry password: ')
+            self.assertFalse(termios.tcgetattr(terminal.slave)[3] & termios.ICANON)
+            terminal.send('p' * length)
+            terminal.expect('Repeat entry password: ')
+            terminal.send('p' * length)
+            self.assertEqual(terminal.process.wait(timeout=15), 0)
+            self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+            code, output = terminal.finish()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.assert_ok(self.command(['--show', site])), 'user\n' + 'p' * length + '\n')
+
+    def test_pasting_password_and_confirmation_together_preserves_bytes(self):
+        self.unlock()
+        for index in range(5):
+            password = ('paste-' + str(index) + '-') + 'q' * (4096 - len('paste-0-'))
+            terminal = self.terminal(['--add', 'paired-paste-' + str(index), 'user'])
+            terminal.expect('Entry password: ')
+            terminal.send_bytes((password + '\n' + password + '\n').encode())
+            code, output = terminal.finish()
+            self.assertEqual(code, 0, output)
+            self.assertNotIn('qqqqqq', output)
+            self.assertEqual(self.assert_ok(self.command(['--show', 'paired-paste-' + str(index)])), 'user\n' + password + '\n')
 
     def test_oversized_entry_input_fails_and_restores_echo(self):
         self.unlock()
         original = self.vault.read_bytes()
         terminal = self.terminal(['--add', 'oversized-input', 'user'])
         terminal.expect('Entry password: ')
-        attributes = termios.tcgetattr(terminal.slave)
-        attributes[3] &= ~termios.ICANON
-        attributes[6][termios.VMIN] = 1
-        attributes[6][termios.VTIME] = 0
-        termios.tcsetattr(terminal.slave, termios.TCSANOW, attributes)
         terminal.send('p' * 4097)
         self.assertEqual(terminal.process.wait(timeout=5), 1)
-        self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
         _, output = terminal.finish()
         self.assertIn('exceeds 4096', output)
         self.assertEqual(self.vault.read_bytes(), original)
@@ -653,17 +652,89 @@ else:
         terminal = self.terminal(['--add', 'canonical-long', 'user'])
         terminal.expect('Entry password: ')
         terminal.send('p' * 4097)
-        terminal.expect('Repeat entry password: ')
-        terminal.send('p' * 4097)
         code, output = terminal.finish()
-        if code == 0:
-            shown = self.assert_ok(self.command(['--show', 'canonical-long']))
-            stored = shown[len('user\n'):-1]
-            self.assertEqual(len(stored), 4097,
-                             '4097-byte input silently stored as {} bytes'.format(len(stored)))
-            self.assertEqual(stored, 'p' * 4097)
-        else:
+        self.assertEqual(code, 1, output)
+        self.assertIn('exceeds 4096', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_password_editing_backspace_utf8_line_and_word_erase(self):
+        self.unlock()
+        cases = [
+            (b'abx\x7fc\n', 'abc'), (b'abx\bc\n', 'abc'),
+            ('пароль🔑'.encode() + b'\x7f!\n', 'пароль!'),
+            ('абв'.encode() + b'\x7f\n', 'аб'),
+            (b'wrong\x15right\n', 'right'),
+            ('один два'.encode() + b'\x17' + 'три\n'.encode(), 'один три'),
+            (b'\x7f\x15\x17ok\n', 'ok'),
+        ]
+        for index, (typed, expected) in enumerate(cases):
+            terminal = self.terminal(['--add', 'edited-' + str(index), 'user'])
+            terminal.expect('Entry password: ')
+            terminal.send_bytes(typed)
+            terminal.expect('Repeat entry password: ')
+            terminal.send(expected)
+            self.assertEqual(terminal.process.wait(timeout=15), 0)
+            self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+            code, output = terminal.finish()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(self.assert_ok(self.command(['--show', 'edited-' + str(index)])), 'user\n' + expected + '\n')
+
+    def test_ctrl_d_cancels_password_without_changes(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        for typed in [b'\x04', b'partial-secret\x04']:
+            terminal = self.terminal(['--add', 'cancelled', 'user'])
+            terminal.expect('Entry password: ')
+            terminal.send_bytes(typed)
+            self.assertEqual(terminal.process.wait(timeout=5), 1)
+            self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+            code, output = terminal.finish()
+            self.assertEqual(code, 1, output)
+            self.assertIn('input cancelled', output)
+            self.assertNotIn('partial-secret', output)
             self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_terminal_generated_interrupts_restore_settings(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        for key, requested_signal in [(b'\x03', signal.SIGINT), (b'\x1c', signal.SIGQUIT)]:
+            terminal = base.Terminal(['--add', 'interrupted-by-key', 'user'], self.env, controlling=True)
+            self.terminals.append(terminal)
+            terminal.expect('Entry password: ')
+            self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ISIG)
+            terminal.send_bytes(b'partial-secret' + key)
+            self.assertEqual(terminal.process.wait(timeout=5), 128 + requested_signal)
+            self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+            _, output = terminal.finish()
+            self.assertNotIn('partial-secret', output)
+            self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_master_password_4096_bytes_roundtrips(self):
+        self.vault.unlink()
+        password = 'я' * 2048  # The limit counts bytes, not Unicode characters.
+        terminal = self.terminal(['--init', '--no-cache'])
+        terminal.expect('New master password: ')
+        terminal.send(password)
+        terminal.expect('Repeat new master password: ')
+        terminal.send(password)
+        self.assertEqual(terminal.process.wait(timeout=15), 0)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        self.assertEqual(terminal.finish()[0], 0)
+        code, output = self.auth(['--list', '--no-cache'], password).finish()
+        self.assertEqual(code, 0, output)
+
+    def test_large_paste_is_rejected_without_truncation_or_echo(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'large-paste', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send('z' * 65536)
+        self.assertEqual(terminal.process.wait(timeout=10), 1)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        _, output = terminal.finish()
+        self.assertIn('exceeds 4096', output)
+        self.assertNotIn('zzzzzz', output)
+        self.assertEqual(self.vault.read_bytes(), original)
 
     def test_clipboard_failure_queue_is_bounded_and_can_be_drained(self):
         self.unlock()
@@ -712,7 +783,12 @@ else:
             with socket.socket(socket.AF_UNIX) as overflow:
                 overflow.settimeout(4)
                 overflow.connect(str(path))
-                response = overflow.recv(4096)
+                response = b''
+                while True:
+                    chunk = overflow.recv(4096)
+                    if not chunk:
+                        break
+                    response += chunk
                 self.assertIn(b'busy', response)
         finally:
             for client in clients:
@@ -767,6 +843,7 @@ else:
             self.assert_ok(self.command(['--list']))
         else:
             self.assertEqual(code, 1, output)
+            self.assertIn('invalid vault data size', output)
             self.assertEqual(self.vault.read_bytes(), original)
 
 
@@ -918,14 +995,14 @@ def interrupted_prompt(stage, requested_signal):
         self.assertFalse(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
         terminal.process.send_signal(requested_signal)
         self.assertEqual(terminal.process.wait(timeout=5), 128 + requested_signal)
-        self.assertTrue(termios.tcgetattr(terminal.slave)[3] & termios.ECHO)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
         terminal.finish()
         self.assertEqual(self.vault.read_bytes(), original)
     return test
 
 
 for stage in ['entry', 'repeat_entry', 'new_master', 'repeat_delete']:
-    for requested_signal in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+    for requested_signal in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT]:
         setattr(Scenarios, 'test_interrupt_' + stage + '_' + str(requested_signal), interrupted_prompt(stage, requested_signal))
 
 

@@ -12,26 +12,70 @@ namespace {
 static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handling requires lock-free atomics");
 std::atomic<int> interrupted{0};
 void signal_handler(int signal) { interrupted.store(signal, std::memory_order_relaxed); }
-class TerminalEchoGuard {
+int set_terminal(const termios& term) {
+    int result;
+    do { result = tcsetattr(STDIN_FILENO, TCSANOW, &term); } while (result != 0 && errno == EINTR);
+    return result;
+}
+class TerminalInputGuard {
 public:
-    explicit TerminalEchoGuard(bool hide) {
+    explicit TerminalInputGuard(bool hide) {
         if (!isatty(STDIN_FILENO)) throw std::runtime_error("stdin is not a terminal");
         if (!hide) return;
         if (tcgetattr(STDIN_FILENO, &old_) != 0) throw std::runtime_error("cannot read terminal attributes");
-        termios term = old_; term.c_lflag &= ~ECHO;
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &term) != 0) throw std::runtime_error("cannot disable terminal echo");
+        termios term = old_;
+        // Canonical input silently discards bytes past the kernel's line
+        // limit. Read bytes ourselves, retaining signal and CR/LF handling.
+        term.c_lflag &= ~(ECHO | ECHONL | ICANON | IEXTEN);
+        term.c_cc[VMIN] = 1;
+        term.c_cc[VTIME] = 0;
+        if (set_terminal(term) != 0) throw std::runtime_error("cannot configure secure terminal input");
         changed_ = true;
     }
-    ~TerminalEchoGuard() { if (changed_) tcsetattr(STDIN_FILENO, TCSANOW, &old_); }
+    ~TerminalInputGuard() { if (changed_) set_terminal(old_); }
+    bool erase(unsigned char c) const { return matches(VERASE, c) || c == '\b' || c == 127; }
+    bool kill_line(unsigned char c) const { return matches(VKILL, c); }
+    bool kill_word(unsigned char c) const { return (old_.c_lflag & IEXTEN) && matches(VWERASE, c); }
+    bool cancel(unsigned char c) const { return matches(VEOF, c); }
+    void discard_pending() const {
+        if (changed_) while (tcflush(STDIN_FILENO, TCIFLUSH) != 0 && errno == EINTR) {}
+    }
 private:
+    bool matches(size_t index, unsigned char c) const {
+        return old_.c_cc[index] != _POSIX_VDISABLE && c == old_.c_cc[index];
+    }
     termios old_{};
     bool changed_ = false;
 };
+template<class Buffer> void erase_last(Buffer& value) {
+    if (value.empty()) return;
+    size_t begin = value.size() - 1;
+    while (begin && (static_cast<unsigned char>(value.data()[begin]) & 0xc0) == 0x80) --begin;
+    const auto lead = static_cast<unsigned char>(value.data()[begin]);
+    const size_t length = lead < 0x80 ? 1 : (lead >= 0xc2 && lead <= 0xdf ? 2 :
+                          (lead >= 0xe0 && lead <= 0xef ? 3 : (lead >= 0xf0 && lead <= 0xf4 ? 4 : 1)));
+    // Delete a complete UTF-8 code point; malformed byte sequences lose one
+    // byte at a time. Password::resize wipes every removed byte.
+    bool complete = value.size() - begin == length;
+    if (complete && length > 1) {
+        const auto second = static_cast<unsigned char>(value.data()[begin + 1]);
+        if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+            (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90)) complete = false;
+    }
+    if (!complete) begin = value.size() - 1;
+    value.resize(begin);
+}
+template<class Buffer> void erase_word(Buffer& value) {
+    auto space = [&] { const char c = value.data()[value.size() - 1]; return c == ' ' || c == '\t'; };
+    while (!value.empty() && space()) erase_last(value);
+    while (!value.empty() && !space()) erase_last(value);
+}
 template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden) {
-    TerminalEchoGuard guard(hidden);
+    TerminalInputGuard guard(hidden);
     check_interruption();
     std::cout << prompt << std::flush;
     Buffer value;
+    bool overflow = false;
     try {
         for (;;) {
             check_interruption();
@@ -39,13 +83,28 @@ template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden)
             const ssize_t n = read(STDIN_FILENO, &c, 1);
             if (n < 0 && errno == EINTR) { check_interruption(); continue; }
             if (n <= 0) throw std::runtime_error("cannot read input");
-            if (c == '\n') break;
-            if (value.size() >= 4096) throw std::runtime_error("input exceeds 4096 bytes");
+            if (c == '\n') {
+                if (overflow) throw std::runtime_error("input exceeds 4096 bytes");
+                break;
+            }
+            if (hidden) {
+                if (guard.cancel(static_cast<unsigned char>(c))) throw std::runtime_error("input cancelled");
+                if (overflow) { sodium_memzero(&c, sizeof(c)); continue; }
+                if (guard.erase(static_cast<unsigned char>(c))) { erase_last(value); continue; }
+                if (guard.kill_line(static_cast<unsigned char>(c))) { value.clear(); continue; }
+                if (guard.kill_word(static_cast<unsigned char>(c))) { erase_word(value); continue; }
+            }
+            if (value.size() >= Password::MAX_SIZE) {
+                sodium_memzero(&c, sizeof(c));
+                if (hidden) { overflow = true; continue; }
+                throw std::runtime_error("input exceeds 4096 bytes");
+            }
             value.push_back(c);
             sodium_memzero(&c, sizeof(c));
         }
     } catch (...) {
         value.clear();
+        guard.discard_pending();
         std::cout << std::endl;
         throw;
     }
@@ -57,7 +116,7 @@ void install_signal_handlers() {
     struct sigaction action{};
     action.sa_handler = signal_handler;
     sigemptyset(&action.sa_mask);
-    for (int signal : {SIGINT, SIGTERM, SIGHUP})
+    for (int signal : {SIGINT, SIGTERM, SIGHUP, SIGQUIT})
         if (sigaction(signal, &action, nullptr) != 0) throw std::runtime_error("cannot install signal handler");
     action.sa_handler = SIG_IGN;
     if (sigaction(SIGPIPE, &action, nullptr) != 0) throw std::runtime_error("cannot ignore SIGPIPE");

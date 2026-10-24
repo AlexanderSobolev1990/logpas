@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.7)
 
-project(logpas VERSION 1.3.0)
+project(logpas VERSION 1.3.1)
 
 include(GNUInstallDirs)
 
@@ -118,8 +118,11 @@ if(BUILD_TESTING)
         add_test(NAME logpas_clipboard_timer
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test>
                 Regressions.test_clipboard_deadline_survives_cli_and_preserves_other_selection)
+        add_test(NAME logpas_user_scenarios
+            COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scenarios.py $<TARGET_FILE:logpas_test>)
         set_tests_properties(logpas_regressions PROPERTIES TIMEOUT 180)
         set_tests_properties(logpas_clipboard_timer PROPERTIES TIMEOUT 90)
+        set_tests_properties(logpas_user_scenarios PROPERTIES TIMEOUT 600)
     endif()
 endif()
 
@@ -129,6 +132,12 @@ foreach(logpas_target logpas logpas_test logpas_core_tests)
         target_compile_options(${logpas_target} PRIVATE -Wall -Wextra -Wpedantic)
         if(LOGPAS_SANITIZERS)
             target_compile_options(${logpas_target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            # Boost's JSON parser becomes prohibitively slow with both -O0 and
+            # instrumentation at the 32 MiB boundary. Keep debug symbols and
+            # sanitizer checks while making the full input-limit test usable.
+            if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+                target_compile_options(${logpas_target} PRIVATE -O2)
+            endif()
             set_property(TARGET ${logpas_target} APPEND_STRING PROPERTY LINK_FLAGS " -fsanitize=address,undefined")
         endif()
     endif()
