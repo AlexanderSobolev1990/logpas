@@ -5,8 +5,8 @@
 
 class Vault {
 public:
-    void parse_json(std::string& json);
-    std::string dump_json() const;
+    void parse_json(SecretBytes& json);
+    SecretBytes dump_json() const;
     void add(const Entry& e);
     bool update(const Entry& e);
     bool remove(const std::string& site);

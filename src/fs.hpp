@@ -26,5 +26,17 @@ public:
 private:
     int fd_ = -1;
 };
-bool read_vault(VaultData& data, bool backup = false);
-void write_vault(const VaultData& data, bool keep_backup = true);
+enum class SaveResult { Durable, DurabilityUncertain };
+
+// Only this object can write a snapshot, and it owns the transaction lock.
+class VaultTransaction {
+public:
+    explicit VaultTransaction(bool exclusive, bool backup = false);
+    bool exists() const { return exists_; }
+    const VaultData& data() const { return data_; }
+    SaveResult save(VaultData& data, bool keep_backup = true);
+private:
+    VaultLock lock_;
+    bool exclusive_, exists_;
+    VaultData data_;
+};

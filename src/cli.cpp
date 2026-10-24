@@ -1,79 +1,63 @@
 #include "cli.hpp"
+#include "session.hpp"
 #include "vault.hpp"
 #include "generator.hpp"
 #include "secure_input.hpp"
-#include "secure_memory.hpp"
-#include "fs.hpp"
-#include "crypto.hpp"
-#include "session.hpp"
+#include "io.hpp"
 #include <boost/program_options.hpp>
 #include <iostream>
 #include <fstream>
-#include <iterator>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <cstdlib>
-#include <stdexcept>
 
 #ifndef LOGPAS_VERSION
 #define LOGPAS_VERSION "unknown"
 #endif
 
 namespace {
-std::string read_secret_twice(const std::string& first, const std::string& second) {
-    std::string value = read_password(first);
-    try {
-        std::string repeat = read_password(second);
-        SecureStringGuard guard(repeat);
-        if (value.empty()) throw std::runtime_error("password must not be empty");
-        if (value.size() != repeat.size() || sodium_memcmp(value.data(), repeat.data(), value.size()) != 0)
-            throw std::runtime_error("password mismatch");
-    } catch (...) { secure_clear(value); throw; }
+Password read_secret_twice(const std::string& first, const std::string& second) {
+    Password value = read_password(first);
+    Password repeat = read_password(second);
+    if (value.empty()) throw std::runtime_error("password must not be empty");
+    if (!value.equals(repeat)) throw std::runtime_error("password mismatch");
     return value;
 }
 unsigned parse_timeout(const std::string& text) {
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
         throw std::runtime_error("cache timeout must be between 0 and 3600 seconds");
-    size_t end = 0;
     unsigned long value;
-    try { value = std::stoul(text, &end); }
+    try { value = std::stoul(text); }
     catch (...) { throw std::runtime_error("cache timeout must be between 0 and 3600 seconds"); }
-    if (end != text.size() || value > 3600) throw std::runtime_error("cache timeout must be between 0 and 3600 seconds");
+    if (value > 3600) throw std::runtime_error("cache timeout must be between 0 and 3600 seconds");
     return static_cast<unsigned>(value);
 }
-void cache_key(const VaultData& data, const SecureKey& key, unsigned timeout, std::uint64_t generation = 0) {
-    if (!timeout) return;
-    try { session_store_key(data.stamp, key, timeout, generation); }
-    catch (const std::exception& e) { std::cerr << "warning: session was not cached: " << e.what() << '\n'; }
+void check_response(const Response& response) {
+    if (response.result == Result::Error || response.result == Result::NeedAuth)
+        throw std::runtime_error(response.message);
 }
-bool cached_key(const VaultStamp& stamp, SecureKey& key, std::uint64_t& generation) {
-    key.reset(); generation = 0;
-    try { return session_get_key(stamp, key, generation); }
-    catch (const std::exception& e) {
-        key.reset(); generation = 0;
-        std::cerr << "warning: session cache unavailable: " << e.what() << '\n';
-        return false;
+SecretBytes read_import(const std::string& path) {
+    OwnedFd input(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    struct stat st{};
+    if (input.get() < 0 || fstat(input.get(), &st) != 0 || !S_ISREG(st.st_mode))
+        throw std::runtime_error("input must be a readable regular JSON file");
+    constexpr size_t maximum = 32 * 1024 * 1024;
+    if (st.st_size <= 0 || st.st_size > static_cast<off_t>(maximum)) throw std::runtime_error("invalid input JSON size");
+    SecretBytes result;
+    char bytes[4096];
+    for (;;) {
+        const ssize_t count = read(input.get(), bytes, sizeof(bytes));
+        if (count < 0 && errno == EINTR) { check_interruption(); continue; }
+        if (count < 0) { sodium_memzero(bytes, sizeof(bytes)); throw std::runtime_error("cannot read input JSON"); }
+        if (!count) break;
+        if (result.size() + static_cast<size_t>(count) > maximum) {
+            sodium_memzero(bytes, sizeof(bytes)); throw std::runtime_error("input JSON exceeds 32 MiB");
+        }
+        result.append(bytes, static_cast<size_t>(count)); sodium_memzero(bytes, sizeof(bytes));
     }
-}
-void clear_session_after_write() {
-    // A completed disk transaction must not be reported as failed because a
-    // disappearing daemon could not acknowledge cache/clipboard cleanup.
-    try { session_lock(); }
-    catch (const std::exception& e) { std::cerr << "warning: session cleanup failed: " << e.what() << '\n'; }
-}
-void encrypt_vault(const Vault& vault, VaultData& data, const SecureKey& key, bool backup = true) {
-    std::string plain = vault.dump_json();
-    SecureStringGuard guard(plain);
-    data.cipher = encrypt_data(plain, key, data.nonce, data.tag);
-    check_interruption();
-    write_vault(data, backup);
-    data.stamp = current_vault_stamp();
-}
-void decrypt_vault(Vault& vault, const VaultData& data, const SecureKey& key) {
-    std::string plain = decrypt_data(data.cipher, key, data.nonce, data.tag);
-    SecureStringGuard guard(plain);
-    vault.parse_json(plain);
+    return result;
 }
 }
-
 int run_cli(int argc, char** argv) {
     namespace po = boost::program_options;
     po::options_description desc("Options", 220);
@@ -178,166 +162,100 @@ int run_cli(int argc, char** argv) {
         desc.print(std::cout, 20); std::cout << std::endl;
         return EXIT_SUCCESS;
     }
-    unsigned commands = 0;
-    for (const char* name : {"ver", "gen", "init", "recover", "passwd", "lock", "enc", "dec", "add", "upd", "del", "show", "cp", "cl", "srch", "all", "list"})
-        commands += vm.count(name) ? 1 : 0;
+    const std::pair<const char*, Command> operations[] = {
+        {"init", Command::Init}, {"recover", Command::ValidateBackup}, {"passwd", Command::ChangePassword},
+        {"lock", Command::Lock}, {"enc", Command::Import}, {"dec", Command::Export},
+        {"add", Command::Add}, {"upd", Command::Update}, {"del", Command::Delete}, {"show", Command::Show},
+        {"cp", Command::CopyPassword}, {"cl", Command::CopyLogin}, {"srch", Command::Search},
+        {"all", Command::All}, {"list", Command::List}
+    };
+    unsigned commands = (vm.count("gen") ? 1 : 0) + (vm.count("ver") ? 1 : 0);
+    Request request;
+    for (const auto& operation : operations) if (vm.count(operation.first)) { ++commands; request.command = operation.second; }
     if (commands != 1) throw std::runtime_error("specify exactly one command (see --help)");
     if (vm.count("ver")) { std::cout << LOGPAS_VERSION << std::endl; return EXIT_SUCCESS; }
     if (vm.count("gen")) {
         const int length = vm["gen"].as<int>();
         if (length < 1 || length > 4096) throw std::runtime_error("password length must be between 1 and 4096");
-        std::string generated = generate_password(static_cast<size_t>(length));
-        SecureStringGuard guard(generated);
+        std::string generated = generate_password(static_cast<size_t>(length)); SecureStringGuard guard(generated);
         std::cout << generated << std::endl; return EXIT_SUCCESS;
     }
-    for (const char* name : {"add", "upd"}) {
-        if (vm.count(name)) {
-            const auto& values = vm[name].as<std::vector<std::string>>();
-            if (values.size() != 2 || values[0].empty() || values[1].empty())
-                throw std::runtime_error("need: nonempty site login");
-        }
+    if (vm.count("add") || vm.count("upd")) {
+        const auto& values = vm[vm.count("add") ? "add" : "upd"].as<std::vector<std::string>>();
+        if (values.size() != 2 || values[0].empty() || values[1].empty()) throw std::runtime_error("need: nonempty site login");
+        request.site = values[0]; request.login = values[1];
     }
-    ensure_storage();
-    remove_legacy_key_cache();
-    if (vm.count("lock")) {
-        session_lock(); std::cout << "vault locked" << std::endl; return EXIT_SUCCESS;
+    for (const char* name : {"del", "show", "cp", "cl", "srch"})
+        if (vm.count(name)) request.site = vm[name].as<std::string>();
+    ensure_storage(); remove_legacy_key_cache();
+    if (request.command == Command::Lock) {
+        auto response = session_request(request, false); check_response(response);
+        std::cout << (response.message.empty() ? "vault locked" : response.message) << std::endl;
+        return EXIT_SUCCESS;
     }
     const char* setting = std::getenv("LOGPAS_CACHE_SECONDS");
-    const unsigned timeout = vm.count("no-cache") ? 0 :
+    request.timeout = vm.count("no-cache") ? 0 :
         parse_timeout(vm.count("timeout") ? vm["timeout"].as<std::string>() : (setting ? setting : "120"));
-    if (!timeout) session_forget_key();
-
-    if (vm.count("init")) {
-        VaultLock lock(true);
-        if (vault_exists()) throw std::runtime_error("vault already exists");
-        if (vault_exists(true)) throw std::runtime_error("backup exists; use --recover instead of creating a new vault");
-        std::string password = read_secret_twice("New master password: ", "Repeat new master password: ");
-        SecureStringGuard guard(password);
-        VaultData data; data.salt = make_salt();
-        SecureKey key = derive_key(password, data.salt); secure_clear(password);
-        Vault empty;
-        encrypt_vault(empty, data, key);
-        cache_key(data, key, timeout);
-        std::cout << "vault initialized" << std::endl;
-        return EXIT_SUCCESS;
+    if (!request.timeout) {
+        Request forget; forget.command = Command::Forget;
+        auto response = session_request(forget, false); check_response(response);
     }
-    if (vm.count("recover")) {
-        VaultLock lock(true);
-        VaultData data;
-        if (!read_vault(data, true)) throw std::runtime_error("backup not found");
-        std::string password = read_password("Backup master password: "); SecureStringGuard guard(password);
-        SecureKey key = derive_key(password, data.salt); secure_clear(password);
-        Vault backup; decrypt_vault(backup, data, key);
+    Request query;
+    auto info = session_request(query); check_response(info);
+    request.ticket = info.ticket;
+    if (request.command == Command::Init) {
+        if (info.flags & 1) throw std::runtime_error("vault already exists");
+        if (info.flags & 2) throw std::runtime_error("backup exists; use --recover");
+        request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
+    } else if (request.command == Command::ValidateBackup) {
+        if (!(info.flags & 2)) throw std::runtime_error("backup not found");
+        request.password = read_password("Backup master password: "); request.authenticated = true;
+        auto validation = session_request(request); check_response(validation);
         if (read_confirmation("Replace vault.enc with the validated backup? Type RESTORE: ") != "RESTORE")
             throw std::runtime_error("recovery cancelled");
-        check_interruption();
-        write_vault(data, false); data.stamp = current_vault_stamp();
-        clear_session_after_write(); cache_key(data, key, timeout);
-        std::cout << "vault restored from backup" << std::endl;
-        return EXIT_SUCCESS;
-    }
-    if (vm.count("enc")) {
-        std::ifstream input(vm["enc"].as<std::string>());
-        if (!input) throw std::runtime_error("cannot open input file");
-        std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        SecureStringGuard json_guard(json);
-        if (!input.eof() && input.fail()) throw std::runtime_error("cannot read input file");
-        input.close();
-        if (json.empty() || json.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid input JSON size");
-        Vault imported; imported.parse_json(json); secure_clear(json);
-        VaultLock lock(true);
-        if (vault_exists()) {
-            VaultData previous; read_vault(previous);
-            std::string old_password = read_password("Current master password: "); SecureStringGuard old_guard(old_password);
-            SecureKey old_key = derive_key(old_password, previous.salt); secure_clear(old_password);
-            Vault existing; decrypt_vault(existing, previous, old_key);
-        } else if (vault_exists(true)) throw std::runtime_error("backup exists; use --recover before importing");
-        std::string password = read_secret_twice("New master password: ", "Repeat new master password: ");
-        SecureStringGuard guard(password);
-        VaultData data; data.salt = make_salt();
-        SecureKey key = derive_key(password, data.salt); secure_clear(password);
-        encrypt_vault(imported, data, key);
-        clear_session_after_write(); cache_key(data, key, timeout);
-        return EXIT_SUCCESS;
-    }
-
-    const bool force_password = vm.count("del") || vm.count("dec") || vm.count("all") || vm.count("passwd");
-    const bool mutating = vm.count("add") || vm.count("upd") || vm.count("del") || vm.count("passwd");
-    SecureKey key;
-    std::uint64_t generation = 0;
-    VaultStamp cached_stamp{};
-    {
-        VaultLock lock(false);
-        if (!vault_exists()) {
-            if (vault_exists(true)) throw std::runtime_error("vault missing; backup exists, use --recover");
+        request.command = Command::Recover; request.ticket = validation.ticket; request.authenticated = false;
+    } else {
+        if (request.command == Command::Import) {
+            request.json = read_import(vm["enc"].as<std::string>());
+            Vault validation; validation.parse_json(request.json);
+        } else if (!(info.flags & 1)) {
+            if (info.flags & 2) throw std::runtime_error("vault missing; backup exists, use --recover");
             throw std::runtime_error("vault not found; create it with --init or import with --enc");
         }
-        cached_stamp = current_vault_stamp();
-        if (timeout && !force_password) cached_key(cached_stamp, key, generation);
-    }
-    std::string password; SecureStringGuard password_guard(password);
-    if (!key) password = read_password("Master password: ");
-    if (vm.count("del")) {
-        std::cout << "WARNING: record will be permanently DELETED!" << std::endl;
-        std::string repeat = read_password("Repeat master password: "); SecureStringGuard repeat_guard(repeat);
-        if (password.size() != repeat.size() || sodium_memcmp(password.data(), repeat.data(), password.size()) != 0)
-            throw std::runtime_error("master password mismatch");
-    }
-    std::string entry_password; SecureStringGuard entry_guard(entry_password);
-    if (vm.count("add") || vm.count("upd"))
-        entry_password = read_secret_twice("Entry password: ", "Repeat entry password: ");
-    std::string new_password; SecureStringGuard new_guard(new_password);
-    if (vm.count("passwd")) new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
-
-    // Prompts precede the transaction, so an unattended terminal does not
-    // block other writers. Reload under the lock before applying the change.
-    VaultLock lock(mutating);
-    VaultData data;
-    if (!read_vault(data)) throw std::runtime_error("vault disappeared; use --recover if a backup is available");
-    if (key && cached_stamp != data.stamp) {
-        // Another LOGPAS command may already have saved the current version
-        // and refreshed its session. Reuse that key before asking again.
-        if (!cached_key(data.stamp, key, generation))
-            password = read_password("Master password (vault changed): ");
-    }
-    if (!key) { key = derive_key(password, data.salt); secure_clear(password); }
-    Vault vault; decrypt_vault(vault, data, key);
-    if (vm.count("add") || vm.count("upd")) {
-        const char* name = vm.count("add") ? "add" : "upd";
-        const auto& args = vm[name].as<std::vector<std::string>>();
-        Entry entry(args[0], args[1], entry_password); secure_clear(entry_password);
-        if (vm.count("add")) vault.add(entry);
-        else if (!vault.update(entry)) throw std::runtime_error("entry not found");
-        encrypt_vault(vault, data, key);
-    } else if (vm.count("del")) {
-        if (!vault.remove(vm["del"].as<std::string>())) throw std::runtime_error("entry not found");
-        encrypt_vault(vault, data, key);
-    } else if (vm.count("passwd")) {
-        data.salt = make_salt(); key = derive_key(new_password, data.salt); secure_clear(new_password);
-        encrypt_vault(vault, data, key);
-        clear_session_after_write();
-        std::cout << "master password changed" << std::endl;
-    } else if (vm.count("show") || vm.count("cp") || vm.count("cl")) {
-        const char* name = vm.count("show") ? "show" : (vm.count("cp") ? "cp" : "cl");
-        const Entry* entry = vault.find(vm[name].as<std::string>());
-        if (!entry) throw std::runtime_error("entry not found");
-        if (vm.count("show")) std::cout << entry->login << '\n' << entry->password << std::endl;
-        else {
-            session_copy(vm.count("cp") ? entry->password : entry->login);
-            std::cout << (vm.count("cp") ? "password" : "login") << " copied to clipboard" << std::endl;
+        if ((info.flags & 1) && (requires_fresh_password(request.command) || !request.timeout || !info.ticket)) {
+            request.password = read_password(request.command == Command::Import ? "Current master password: " : "Master password: ");
+            request.authenticated = true;
         }
-    } else if (vm.count("list") || vm.count("srch")) {
-        for (const auto& site : vault.search_sites(vm.count("srch") ? vm["srch"].as<std::string>() : ""))
-            std::cout << site << std::endl;
-    } else if (vm.count("all") || vm.count("dec")) {
-        std::string plain = vault.dump_json(); SecureStringGuard plain_guard(plain);
-        if (vm.count("all")) std::cout << plain << std::endl;
-        else {
-            std::ofstream out(storage_dir() + "/vault.json");
-            out << plain;
+        if (request.command == Command::Delete) {
+            std::cout << "WARNING: record will be permanently DELETED!" << std::endl;
+            Password repeat = read_password("Repeat master password: ");
+            if (!request.password.equals(repeat)) throw std::runtime_error("master password mismatch");
         }
+        if (request.command == Command::Add || request.command == Command::Update)
+            request.entry_password = read_secret_twice("Entry password: ", "Repeat entry password: ");
+        if (request.command == Command::ChangePassword || request.command == Command::Import)
+            request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
     }
-    check_interruption();
-    cache_key(data, key, timeout, generation);
+    Response response;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        response = session_request(request);
+        if (response.result != Result::NeedAuth) break;
+        if (request.command == Command::Recover) throw std::runtime_error("backup authorization expired or was locked; restart --recover");
+        request.password = read_password("Master password (session locked or expired): ");
+        request.authenticated = true; request.ticket = 0;
+    }
+    check_response(response);
+    if (request.command == Command::Export) {
+        // Preserve the existing explicitly requested export behavior.
+        std::ofstream output(storage_dir() + "/vault.json");
+        output.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
+    } else if (!response.payload.empty()) {
+        std::cout.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
+        std::cout.flush();
+    }
+    if (response.result == Result::DurabilityUncertain) {
+        std::cerr << "warning: " << response.message << std::endl; return 3;
+    }
+    if (!response.message.empty()) std::cout << response.message << std::endl;
     return EXIT_SUCCESS;
 }

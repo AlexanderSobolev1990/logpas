@@ -3,13 +3,15 @@
 #include <termios.h>
 #include <unistd.h>
 #include <signal.h>
+#include <atomic>
 #include <cerrno>
 #include <iostream>
 #include <stdexcept>
 
 namespace {
-volatile sig_atomic_t interrupted = 0;
-void signal_handler(int signal) { interrupted = signal; }
+static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handling requires lock-free atomics");
+std::atomic<int> interrupted{0};
+void signal_handler(int signal) { interrupted.store(signal, std::memory_order_relaxed); }
 class TerminalEchoGuard {
 public:
     explicit TerminalEchoGuard(bool hide) {
@@ -25,11 +27,11 @@ private:
     termios old_{};
     bool changed_ = false;
 };
-std::string read_input(const std::string& prompt, bool hidden) {
+template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden) {
     TerminalEchoGuard guard(hidden);
     check_interruption();
     std::cout << prompt << std::flush;
-    std::string value;
+    Buffer value;
     try {
         for (;;) {
             check_interruption();
@@ -38,12 +40,12 @@ std::string read_input(const std::string& prompt, bool hidden) {
             if (n < 0 && errno == EINTR) { check_interruption(); continue; }
             if (n <= 0) throw std::runtime_error("cannot read input");
             if (c == '\n') break;
-            if (value.size() >= 65536) throw std::runtime_error("input is too long");
+            if (value.size() >= 4096) throw std::runtime_error("input exceeds 4096 bytes");
             value.push_back(c);
             sodium_memzero(&c, sizeof(c));
         }
     } catch (...) {
-        secure_clear(value);
+        value.clear();
         std::cout << std::endl;
         throw;
     }
@@ -60,7 +62,7 @@ void install_signal_handlers() {
     action.sa_handler = SIG_IGN;
     if (sigaction(SIGPIPE, &action, nullptr) != 0) throw std::runtime_error("cannot ignore SIGPIPE");
 }
-int interruption_signal() { return interrupted; }
-void check_interruption() { if (interrupted) throw std::runtime_error("interrupted"); }
-std::string read_password(const std::string& prompt) { return read_input(prompt, true); }
-std::string read_confirmation(const std::string& prompt) { return read_input(prompt, false); }
+int interruption_signal() { return interrupted.load(std::memory_order_relaxed); }
+void check_interruption() { if (interrupted.load(std::memory_order_relaxed)) throw std::runtime_error("interrupted"); }
+Password read_password(const std::string& prompt) { return read_input<Password>(prompt, true); }
+std::string read_confirmation(const std::string& prompt) { return read_input<std::string>(prompt, false); }

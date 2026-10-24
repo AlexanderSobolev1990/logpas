@@ -6,9 +6,13 @@
 #include <cstdarg>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <atomic>
 extern "C" char* __real_getenv(const char*);
 extern "C" int __real_rename(const char*, const char*);
 extern "C" int __real_open(const char*, int, ...);
+extern "C" int __real_fsync(int);
+static std::atomic<bool> replaced{false};
 extern "C" char* __wrap_getenv(const char* name) {
     const char* replacement = nullptr;
     if (std::strcmp(name, "HOME") == 0) replacement = "LOGPAS_TEST_HOME";
@@ -23,8 +27,16 @@ extern "C" int __wrap_rename(const char* source, const char* destination) {
     const char* fault = __real_getenv("LOGPAS_TEST_CRASH_AT");
     if (fault && std::strcmp(fault, "before-replace") == 0 && std::strstr(source, "/vault.tmp.")) _exit(77);
     const int result = __real_rename(source, destination);
+    if (result == 0 && std::strstr(source, "/vault.tmp.")) replaced = true;
     if (result == 0 && fault && std::strcmp(fault, "after-replace") == 0 && std::strstr(source, "/vault.tmp.")) _exit(77);
     return result;
+}
+extern "C" int __wrap_fsync(int fd) {
+    struct stat st{};
+    if (__real_getenv("LOGPAS_TEST_SYNC_ERROR") && replaced && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EIO; return -1;
+    }
+    return __real_fsync(fd);
 }
 extern "C" int __wrap_open(const char* path, int flags, ...) {
     mode_t mode = 0;

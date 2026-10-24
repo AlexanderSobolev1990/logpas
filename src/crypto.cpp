@@ -33,22 +33,22 @@ static void check_evp(int ok, const char* message) {
     }
 }
 
-SecureKey derive_key(const std::string& pass,
+SecureKey derive_key(SecretView pass,
                                       const std::vector<unsigned char>& salt) {
     if (salt.size() != crypto_pwhash_SALTBYTES) throw std::runtime_error("invalid salt size");
     SecureKey key;
     key.allocate();
-    if (crypto_pwhash(key.data(), key.size(), pass.c_str(), pass.size(),
+    if (crypto_pwhash(key.data(), key.size(), pass.data(), pass.size(),
                       salt.data(),
-                      crypto_pwhash_OPSLIMIT_MODERATE,
-                      crypto_pwhash_MEMLIMIT_MODERATE,
+                      3, // LPASS01 stores no KDF profile: these values are part of its format.
+                      268435456,
                       crypto_pwhash_ALG_ARGON2ID13) != 0) {
         throw std::runtime_error("key derivation failed");
     }
     return key;
 }
 
-std::vector<unsigned char> encrypt_data(const std::string& data,
+std::vector<unsigned char> encrypt_data(SecretView data,
                                         const SecureKey& key,
                                         std::vector<unsigned char>& nonce,
                                         std::vector<unsigned char>& tag) {
@@ -98,7 +98,7 @@ std::vector<unsigned char> encrypt_data(const std::string& data,
     return out;
 }
 
-std::string decrypt_data(const std::vector<unsigned char>& cipher,
+SecretBytes decrypt_data(const std::vector<unsigned char>& cipher,
                          const SecureKey& key,
                          const std::vector<unsigned char>& nonce,
                          const std::vector<unsigned char>& tag) {
@@ -145,7 +145,8 @@ std::string decrypt_data(const std::vector<unsigned char>& cipher,
 
     total += len;
 
-    std::string plain(reinterpret_cast<char*>(out.data()), total);
+    SecretBytes plain;
+    plain.append(reinterpret_cast<char*>(out.data()), static_cast<size_t>(total));
     secure_clear(out);
     return plain;
 }

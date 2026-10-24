@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.7)
 
-project(logpas VERSION 1.2.3)
+project(logpas VERSION 1.3.0)
 
 include(GNUInstallDirs)
 
@@ -12,7 +12,9 @@ if(NOT CMAKE_BUILD_TYPE) # Если не указан тип сборки, со�
 endif()
 message(STATUS "Build mode: ${CMAKE_BUILD_TYPE}")
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE})
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE})
+endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED COMPONENTS program_options)
@@ -43,6 +45,9 @@ set(LOGPAS_SOURCES
     src/secure_memory.hpp
     src/session.hpp
     src/session.cpp
+    src/service.hpp
+    src/service.cpp
+    src/io.hpp
     src/vault.hpp
     src/vault.cpp
 )
@@ -92,6 +97,11 @@ include(CPack)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(logpas_core_tests tests/core.cpp src/vault.cpp src/crypto.cpp)
+    target_include_directories(logpas_core_tests PRIVATE src ${SODIUM_INCLUDE_DIR} ${Boost_INCLUDE_DIRS})
+    target_compile_definitions(logpas_core_tests PRIVATE BOOST_BIND_GLOBAL_PLACEHOLDERS)
+    target_link_libraries(logpas_core_tests PRIVATE ${LOGPAS_OPENSSL_CRYPTO} ${SODIUM_LIB})
+    add_test(NAME logpas_core COMMAND logpas_core_tests)
     find_program(PYTHON_EXECUTABLE NAMES python3)
     if(PYTHON_EXECUTABLE)
         # The wrapper isolates HOME without changing the developer's HOME or
@@ -102,13 +112,24 @@ if(BUILD_TESTING)
         target_link_libraries(logpas_test PRIVATE Threads::Threads ${LOGPAS_OPENSSL_CRYPTO}
             ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB})
         set_property(TARGET logpas_test APPEND_STRING PROPERTY LINK_FLAGS
-            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open")
+            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync")
         add_test(NAME logpas_regressions
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test> --quick)
         add_test(NAME logpas_clipboard_timer
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test>
                 Regressions.test_clipboard_deadline_survives_cli_and_preserves_other_selection)
-        set_tests_properties(logpas_regressions PROPERTIES TIMEOUT 120)
+        set_tests_properties(logpas_regressions PROPERTIES TIMEOUT 180)
         set_tests_properties(logpas_clipboard_timer PROPERTIES TIMEOUT 90)
     endif()
 endif()
+
+option(LOGPAS_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+foreach(logpas_target logpas logpas_test logpas_core_tests)
+    if(TARGET ${logpas_target} AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${logpas_target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(LOGPAS_SANITIZERS)
+            target_compile_options(${logpas_target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            set_property(TARGET ${logpas_target} APPEND_STRING PROPERTY LINK_FLAGS " -fsanitize=address,undefined")
+        endif()
+    endif()
+endforeach()

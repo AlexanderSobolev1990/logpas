@@ -16,13 +16,13 @@ struct TreeGuard {
 };
 class InputBuffer : public std::streambuf {
 public:
-    explicit InputBuffer(std::string& data) {
-        if (!data.empty()) setg(&data[0], &data[0], &data[0] + data.size());
+    explicit InputBuffer(SecretBytes& data) {
+        if (!data.empty()) setg(data.mutable_data(), data.mutable_data(), data.mutable_data() + data.size());
     }
 };
 class OutputBuffer : public std::streambuf {
 public:
-    explicit OutputBuffer(std::string& data) : data_(data) {}
+    explicit OutputBuffer(SecretBytes& data) : data_(data) {}
 protected:
     int_type overflow(int_type c) override {
         if (!traits_type::eq_int_type(c, traits_type::eof())) data_.push_back(traits_type::to_char_type(c));
@@ -32,9 +32,14 @@ protected:
         data_.append(data, static_cast<size_t>(size)); return size;
     }
 private:
-    std::string& data_;
+    SecretBytes& data_;
 };
 void validate(const Entry& e) {
+    if (e.site.size() > 4096 || e.login.size() > 4096 || e.password.size() > 65536)
+        throw std::runtime_error("vault field exceeds its size limit");
+    for (const auto* field : {&e.site, &e.login})
+        for (unsigned char c : *field)
+            if (c < 32 || c == 127) throw std::runtime_error("site and login must not contain control characters");
     if (e.site.empty() || e.login.empty() || e.password.empty())
         throw std::runtime_error("site, login and password must not be empty");
 }
@@ -63,7 +68,24 @@ std::vector<std::string> Vault::search_sites(const std::string& q) const {
     for (const auto& e : entries) if (e.site.find(q) != std::string::npos) result.push_back(e.site);
     return result;
 }
-void Vault::parse_json(std::string& json) {
+void Vault::parse_json(SecretBytes& json) {
+    if (json.empty() || json.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid input JSON size");
+    unsigned depth = 0;
+    bool quoted = false, escaped = false;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json.data()[i];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') quoted = true;
+        else if (c == '{' || c == '[') {
+            if (++depth > 16) throw std::runtime_error("JSON nesting exceeds 16 levels");
+        } else if (c == '}' || c == ']') {
+            if (!depth) throw std::runtime_error("unbalanced JSON nesting");
+            --depth;
+        }
+    }
     boost::property_tree::ptree root;
     TreeGuard guard{root};
     InputBuffer buffer(json);
@@ -71,11 +93,21 @@ void Vault::parse_json(std::string& json) {
     boost::property_tree::read_json(input, root);
     std::vector<Entry> parsed;
     std::set<std::string> sites;
+    if (root.size() != 1 || root.front().first != "entries")
+        throw std::runtime_error("vault must contain exactly one entries field");
     const auto& array = root.get_child("entries");
+    if (array.size() > 10000) throw std::runtime_error("vault exceeds 10000 records");
     // Older LOGPAS versions serialize an empty array as an empty string.
     if (!array.data().empty()) throw std::runtime_error("invalid entries array");
     for (const auto& item : array) {
         if (!item.first.empty()) throw std::runtime_error("invalid entries array");
+        std::set<std::string> fields;
+        for (const auto& field : item.second) {
+            if ((field.first != "site" && field.first != "login" && field.first != "password") ||
+                !fields.insert(field.first).second || !field.second.empty())
+                throw std::runtime_error("unknown, duplicate or nested entry field");
+        }
+        if (fields.size() != 3) throw std::runtime_error("entry requires site, login and password");
         Entry e;
         e.site = item.second.get_child("site").data();
         e.login = item.second.get_child("login").data();
@@ -86,8 +118,8 @@ void Vault::parse_json(std::string& json) {
     }
     entries.swap(parsed);
 }
-std::string Vault::dump_json() const {
-    if (entries.empty()) return "{\"entries\":[]}\n";
+SecretBytes Vault::dump_json() const {
+    if (entries.empty()) { SecretBytes empty; empty.append("{\"entries\":[]}\n", 15); return empty; }
     boost::property_tree::ptree root;
     TreeGuard guard{root};
     boost::property_tree::ptree array;
@@ -99,12 +131,12 @@ std::string Vault::dump_json() const {
         array.push_back(std::make_pair("", item));
     }
     root.add_child("entries", array);
-    std::string result;
+    SecretBytes result;
     OutputBuffer buffer(result);
     std::ostream output(&buffer);
     try {
         boost::property_tree::write_json(output, root, true);
         if (!output.good()) throw std::runtime_error("json serialization failed");
-    } catch (...) { secure_clear(result); throw; }
+    } catch (...) { result.clear(); throw; }
     return result;
 }

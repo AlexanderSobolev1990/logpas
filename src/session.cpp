@@ -1,6 +1,5 @@
 #include "session.hpp"
-#include "clipboard.hpp"
-#include "secure_input.hpp"
+#include "io.hpp"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -8,60 +7,28 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <poll.h>
 #include <sodium.h>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
-#include <cstdint>
-#include <chrono>
-#include <stdexcept>
 #include <limits.h>
-#include <dirent.h>
+#include <thread>
+#include <atomic>
+#include <memory>
+#include <vector>
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr std::uint32_t MAGIC = 0x4c505332;
-enum Operation : std::uint32_t { Get = 1, Store, Lock, Copy, Forget };
-struct Header { std::uint32_t magic, operation, size, seconds; };
-class Fd {
-public:
-    explicit Fd(int value = -1) : fd_(value) {}
-    ~Fd() { if (fd_ >= 0) close(fd_); }
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    Fd(Fd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
-    Fd& operator=(Fd&& other) noexcept {
-        if (this != &other) { if (fd_ >= 0) close(fd_); fd_ = other.fd_; other.fd_ = -1; }
-        return *this;
-    }
-    int get() const { return fd_; }
-private:
-    int fd_;
-};
-void transfer(int fd, void* data, size_t size, bool sending) {
-    auto* bytes = static_cast<unsigned char*>(data);
-    while (size) {
-        check_interruption();
-        const ssize_t n = sending ? send(fd, bytes, size, MSG_NOSIGNAL) : recv(fd, bytes, size, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) throw std::runtime_error("session agent connection failed");
-        bytes += n; size -= static_cast<size_t>(n);
-    }
-}
-void send_data(int fd, const void* data, size_t size) { transfer(fd, const_cast<void*>(data), size, true); }
-void receive_data(int fd, void* data, size_t size) { transfer(fd, data, size, false); }
-void set_socket_timeout(int fd, int seconds) {
-    timeval timeout{seconds, 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
-        throw std::runtime_error("cannot set session socket timeout");
-}
+using Fd = OwnedFd;
+constexpr std::uint32_t MAGIC = 0x4c505333;
+constexpr size_t MAX_JSON = 32 * 1024 * 1024;
 void check_peer(int fd) {
     struct ucred credentials{};
     socklen_t size = sizeof(credentials);
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 ||
-        credentials.uid != getuid()) throw std::runtime_error("session peer belongs to another user");
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 || credentials.uid != getuid())
+        throw std::runtime_error("session peer belongs to another user");
 }
 void private_directory(const std::string& path) {
     if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
@@ -91,7 +58,7 @@ std::string socket_path() {
     unsigned char hash[16];
     crypto_generichash(hash, sizeof(hash), reinterpret_cast<const unsigned char*>(identity.data()), identity.size(), nullptr, 0);
     char hex[33]; sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
-    return directory + "/" + hex + ".sock";
+    return directory + "/" + hex + "-v3.sock";
 }
 sockaddr_un address_of(const std::string& path) {
     sockaddr_un address{}; address.sun_family = AF_UNIX;
@@ -107,14 +74,19 @@ Fd connect_agent(const std::string& path) {
     }
     if (!S_ISSOCK(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
         throw std::runtime_error("unsafe session socket");
-    Fd fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    Fd fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (fd.get() < 0) throw std::runtime_error("cannot create session socket");
     const auto address = address_of(path);
     if (connect(fd.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
         if (errno == ENOENT || errno == ECONNREFUSED) return Fd();
-        throw std::runtime_error("cannot connect to session agent");
+        if (errno != EINPROGRESS) throw std::runtime_error("cannot connect to session agent");
+        pollfd event{fd.get(), POLLOUT, 0};
+        if (poll(&event, 1, 2000) <= 0) throw std::runtime_error("session connection timed out");
+        int error = 0; socklen_t error_size = sizeof(error);
+        if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &error_size) != 0 || error)
+            throw std::runtime_error("session connection failed");
     }
-    check_peer(fd.get()); set_socket_timeout(fd.get(), 10);
+    check_peer(fd.get());
     return fd;
 }
 Fd start_agent(const std::string& path) {
@@ -122,7 +94,13 @@ Fd start_agent(const std::string& path) {
     struct stat st{};
     if (start_lock.get() < 0 || fstat(start_lock.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_uid != getuid() || (st.st_mode & 0077)) throw std::runtime_error("cannot secure session startup lock");
-    if (flock(start_lock.get(), LOCK_EX) != 0) throw std::runtime_error("cannot lock session startup");
+    const auto lock_deadline = Clock::now() + std::chrono::seconds(5);
+    while (flock(start_lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        check_interruption();
+        if ((errno != EWOULDBLOCK && errno != EINTR) || Clock::now() >= lock_deadline)
+            throw std::runtime_error("session startup lock is busy");
+        poll(nullptr, 0, 20);
+    }
     Fd connection = connect_agent(path);
     if (connection.get() >= 0) return connection;
     if (unlink(path.c_str()) != 0 && errno != ENOENT) throw std::runtime_error("cannot remove stale session socket");
@@ -169,147 +147,183 @@ Fd connection(bool start) {
     Fd fd = connect_agent(path);
     return fd.get() < 0 && start ? start_agent(path) : std::move(fd);
 }
-void request(int fd, Operation op, std::uint32_t size, unsigned seconds = 0) {
-    const Header header{MAGIC, op, size, seconds}; send_data(fd, &header, sizeof(header));
+void put_field(SocketStream& stream, const char* data, size_t size) {
+    stream.put32(static_cast<std::uint32_t>(size)); stream.send(data, size);
 }
-void reply(int fd, std::uint32_t status, const std::string& error = "") {
-    const std::uint32_t fields[] = {status, static_cast<std::uint32_t>(error.size())};
-    send_data(fd, fields, sizeof(fields)); send_data(fd, error.data(), error.size());
+template<class Buffer> void get_field(SocketStream& stream, Buffer& value, size_t maximum) {
+    const size_t size = stream.get32();
+    if (size > maximum) throw std::runtime_error("session field exceeds its size limit");
+    value.resize(size);
+    if (size) stream.receive(value.mutable_data(), size);
 }
-std::uint32_t response(int fd) {
-    std::uint32_t fields[2]; receive_data(fd, fields, sizeof(fields));
-    if (fields[0] > 2 || fields[1] > 4096) throw std::runtime_error("invalid session agent response");
-    std::string error(fields[1], '\0');
-    if (!error.empty()) receive_data(fd, &error[0], error.size());
-    if (fields[0] == 2) throw std::runtime_error(error.empty() ? "session agent request failed" : error);
-    return fields[0];
+void get_text(SocketStream& stream, std::string& text, size_t maximum) {
+    const size_t size = stream.get32();
+    if (size > maximum) throw std::runtime_error("session text exceeds its size limit");
+    text.resize(size);
+    if (size) stream.receive(&text[0], size);
 }
+void send_request(int fd, const Request& request) {
+    SocketStream stream(fd, 10);
+    stream.put32(MAGIC); stream.put32(static_cast<std::uint32_t>(request.command));
+    stream.put32(request.timeout); stream.put32(request.authenticated ? 1 : 0); stream.put64(request.ticket);
+    put_field(stream, request.site.data(), request.site.size());
+    put_field(stream, request.login.data(), request.login.size());
+    put_field(stream, request.password.data(), request.password.size());
+    put_field(stream, request.new_password.data(), request.new_password.size());
+    put_field(stream, request.entry_password.data(), request.entry_password.size());
+    put_field(stream, request.json.data(), request.json.size());
 }
-
-bool session_get_key(const VaultStamp& stamp, SecureKey& key, std::uint64_t& generation) {
-    Fd fd = connection(false);
-    if (fd.get() < 0) return false;
-    request(fd.get(), Get, stamp.size()); send_data(fd.get(), stamp.data(), stamp.size());
-    if (response(fd.get()) != 0) return false;
-    receive_data(fd.get(), &generation, sizeof(generation));
-    key.allocate(); receive_data(fd.get(), key.data(), key.size());
-    return true;
+Request receive_request(int fd) {
+    SocketStream stream(fd, 2);
+    if (stream.get32() != MAGIC) throw std::runtime_error("unsupported session protocol");
+    const auto command = stream.get32();
+    if (command < static_cast<unsigned>(Command::Info) || command > static_cast<unsigned>(Command::Export))
+        throw std::runtime_error("unknown session command");
+    Request request; request.command = static_cast<Command>(command);
+    request.timeout = stream.get32();
+    const auto flags = stream.get32();
+    if (flags > 1 || request.timeout > 3600) throw std::runtime_error("invalid session options");
+    request.authenticated = flags != 0; request.ticket = stream.get64();
+    const bool control = request.command == Command::Info || request.command == Command::Lock || request.command == Command::Forget;
+    get_text(stream, request.site, control ? 0 : 4096);
+    get_text(stream, request.login, control ? 0 : 4096);
+    get_field(stream, request.password, control ? 0 : Password::MAX_SIZE);
+    get_field(stream, request.new_password, control ? 0 : Password::MAX_SIZE);
+    get_field(stream, request.entry_password, control ? 0 : Password::MAX_SIZE);
+    get_field(stream, request.json, request.command == Command::Import ? MAX_JSON : 0);
+    if (control && request.authenticated) throw std::runtime_error("control requests cannot authenticate");
+    return request;
 }
-void session_store_key(const VaultStamp& stamp, const SecureKey& key, unsigned seconds,
-                       std::uint64_t generation) {
-    if (!key || seconds == 0 || seconds > 3600) throw std::runtime_error("invalid session key or timeout");
-    Fd fd = connection(true);
-    request(fd.get(), Store, stamp.size() + key.size() + sizeof(generation), seconds);
-    send_data(fd.get(), &generation, sizeof(generation));
-    send_data(fd.get(), stamp.data(), stamp.size()); send_data(fd.get(), key.data(), key.size());
-    response(fd.get());
+void send_response(int fd, const Response& response) {
+    SocketStream stream(fd, 5);
+    stream.put32(MAGIC); stream.put32(static_cast<std::uint32_t>(response.result));
+    stream.put32(response.flags); stream.put64(response.ticket);
+    const auto message = response.message.substr(0, 4096);
+    put_field(stream, message.data(), message.size());
+    put_field(stream, response.payload.data(), response.payload.size());
 }
-void session_lock() {
-    Fd fd = connection(false);
-    if (fd.get() < 0) return;
-    request(fd.get(), Lock, 0); response(fd.get());
+Response receive_response(int fd) {
+    SocketStream stream(fd, 30);
+    if (stream.get32() != MAGIC) throw std::runtime_error("unsupported session response");
+    Response response;
+    const auto result = stream.get32();
+    if (result > static_cast<unsigned>(Result::DurabilityUncertain)) throw std::runtime_error("invalid session result");
+    response.result = static_cast<Result>(result); response.flags = stream.get32(); response.ticket = stream.get64();
+    get_text(stream, response.message, 4096); get_field(stream, response.payload, MAX_JSON);
+    return response;
 }
-void session_forget_key() {
-    Fd fd = connection(false);
-    if (fd.get() < 0) return;
-    request(fd.get(), Forget, 0); response(fd.get());
+struct Worker {
+    std::thread thread;
+    std::atomic<bool> done{false};
+};
+struct BackgroundThreads {
+    std::atomic<bool>& stopping;
+    std::thread expiry, clipboard;
+    ~BackgroundThreads() { join(); }
+    void join() {
+        stopping = true;
+        if (expiry.joinable()) expiry.join();
+        if (clipboard.joinable()) clipboard.join();
+    }
+};
 }
-void session_copy(const std::string& value) {
-    if (value.empty() || value.size() > 65536) throw std::runtime_error("clipboard value size must be between 1 and 65536 bytes");
-    Fd fd = connection(true);
-    request(fd.get(), Copy, static_cast<std::uint32_t>(value.size()));
-    send_data(fd.get(), value.data(), value.size()); response(fd.get());
+Response session_request(Request& request, bool start) {
+    Fd fd = connection(start);
+    if (fd.get() < 0) return Response{};
+    send_request(fd.get(), request);
+    request.password.clear();
+    return receive_response(fd.get());
 }
 int run_session_agent(int ready_fd) {
     if (ready_fd < 3) return EXIT_FAILURE;
-    // Do not retain file descriptors inherited from a client or its shell.
     DIR* inherited = opendir("/proc/self/fd");
     if (!inherited) return EXIT_FAILURE;
     while (dirent* entry = readdir(inherited)) {
         char* end = nullptr;
         const long fd = std::strtol(entry->d_name, &end, 10);
-        if (end && *end == '\0' && fd > 2 && fd != ready_fd && fd != dirfd(inherited))
-            close(static_cast<int>(fd));
+        if (end && *end == '\0' && fd > 2 && fd != ready_fd && fd != dirfd(inherited)) close(static_cast<int>(fd));
     }
     closedir(inherited);
     Fd ready(ready_fd);
     const auto path = socket_path();
     const auto address = address_of(path);
-    Fd listener(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    if (listener.get() < 0 || bind(listener.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
-        return EXIT_FAILURE;
-    struct SocketCleanup { std::string path; ~SocketCleanup() { unlink(path.c_str()); } } cleanup{path};
+    Fd listener(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (listener.get() < 0 || bind(listener.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) return EXIT_FAILURE;
+    struct Cleanup { std::string path; ~Cleanup() { unlink(path.c_str()); } } cleanup{path};
     if (chmod(path.c_str(), 0600) != 0 || listen(listener.get(), 16) != 0) return EXIT_FAILURE;
-    const char success = '1';
-    if (write(ready.get(), &success, 1) != 1) return EXIT_FAILURE;
-    ready = Fd();
-    SecureKey key;
-    VaultStamp stamp{};
-    std::uint64_t generation = 0;
-    do { randombytes_buf(&generation, sizeof(generation)); } while (!generation);
     ClipboardQueue clipboard;
-    auto deadline = Clock::now();
-    auto last_request = Clock::now();
-    while (!interruption_signal()) {
-        const auto now = Clock::now();
-        if (key) {
-            bool valid = now < deadline;
-            try { valid = valid && current_vault_stamp() == stamp; } catch (...) { valid = false; }
-            if (!valid) key.reset();
+    std::mutex clipboard_mutex;
+    VaultService service(clipboard, clipboard_mutex);
+    std::atomic<bool> stopping{false};
+    BackgroundThreads timers{stopping, {}, {}};
+    timers.expiry = std::thread([&] {
+        while (!stopping && !interruption_signal()) {
+            service.expire();
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
-        clipboard.expire();
-        if (!key && clipboard.empty() && now - last_request >= std::chrono::seconds(2)) break;
-        pollfd poller{listener.get(), POLLIN, 0};
-        const int result = poll(&poller, 1, 100);
-        if (result < 0) { if (errno == EINTR) continue; break; }
-        if (result == 0) continue;
-        Fd client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
-        if (client.get() < 0) continue;
-        try {
-            check_peer(client.get()); set_socket_timeout(client.get(), 2);
-            Header header{}; receive_data(client.get(), &header, sizeof(header));
-            if (header.magic != MAGIC) throw std::runtime_error("invalid session protocol");
-            if (header.operation == Get && header.size == stamp.size()) {
-                VaultStamp requested{}; receive_data(client.get(), requested.data(), requested.size());
-                // Recheck after receiving: an idle or slow client must not
-                // obtain a key whose deadline passed during its request.
-                if (key && (Clock::now() >= deadline || requested != stamp || current_vault_stamp() != stamp)) key.reset();
-                reply(client.get(), key ? 0 : 1);
-                if (key) {
-                    send_data(client.get(), &generation, sizeof(generation));
-                    send_data(client.get(), key.data(), key.size());
+    });
+    timers.clipboard = std::thread([&] {
+        while (!stopping && !interruption_signal()) {
+            { std::lock_guard<std::mutex> lock(clipboard_mutex); clipboard.expire(); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+    const char success = '1';
+    if (write(ready.get(), &success, 1) != 1) stopping = true;
+    ready.reset();
+    std::vector<std::unique_ptr<Worker>> workers;
+    auto last_activity = Clock::now();
+    try {
+        while (!stopping && !interruption_signal()) {
+            for (auto it = workers.begin(); it != workers.end();) {
+                if ((*it)->done) { (*it)->thread.join(); it = workers.erase(it); last_activity = Clock::now(); }
+                else ++it;
+            }
+            bool clipboard_idle = false;
+            {
+                std::unique_lock<std::mutex> lock(clipboard_mutex, std::try_to_lock);
+                clipboard_idle = lock.owns_lock() && clipboard.empty();
+            }
+            if (workers.empty() && clipboard_idle && service.idle() && Clock::now() - last_activity >= std::chrono::seconds(2)) break;
+            pollfd event{listener.get(), POLLIN, 0};
+            const int result = poll(&event, 1, 100);
+            if (result < 0) { if (errno == EINTR) continue; throw std::runtime_error("session accept poll failed"); }
+            if (!result) continue;
+            Fd client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+            if (client.get() < 0) continue;
+            check_peer(client.get());
+            if (workers.size() >= 8) {
+                Response busy; busy.result = Result::Error; busy.message = "session agent is busy; retry shortly";
+                try { send_response(client.get(), busy); } catch (...) {}
+                continue;
+            }
+            workers.emplace_back(new Worker);
+            Worker* worker = workers.back().get();
+            worker->thread = std::thread([&, worker, connection = std::move(client)]() mutable {
+                try {
+                    auto request = receive_request(connection.get());
+                    auto response = service.execute(request);
+                    if (request.command == Command::Lock) {
+                        std::lock_guard<std::mutex> lock(clipboard_mutex);
+                        if (!clipboard.expire(true)) response.message = clipboard.empty() ?
+                            "vault locked; clipboard cleanup failed, clear it manually" :
+                            "vault locked; clipboard cleanup was not confirmed and will be retried";
+                        else response.message = "vault locked";
+                    }
+                    send_response(connection.get(), response);
+                } catch (const std::exception& error) {
+                    Response response; response.result = Result::Error; response.message = error.what();
+                    try { send_response(connection.get(), response); } catch (...) {}
                 }
-            } else if (header.operation == Store && header.size == stamp.size() + 32 + sizeof(generation) && header.seconds > 0 && header.seconds <= 3600) {
-                std::uint64_t previous_generation = 0;
-                receive_data(client.get(), &previous_generation, sizeof(previous_generation));
-                VaultStamp incoming{}; receive_data(client.get(), incoming.data(), incoming.size());
-                SecureKey replacement; replacement.allocate();
-                receive_data(client.get(), replacement.data(), replacement.size());
-                if (previous_generation && previous_generation != generation)
-                    throw std::runtime_error("session was locked while the command was running");
-                if (incoming != current_vault_stamp()) throw std::runtime_error("vault changed before caching the key");
-                key = std::move(replacement); stamp = incoming;
-                deadline = Clock::now() + std::chrono::seconds(header.seconds);
-                reply(client.get(), 0);
-            } else if (header.operation == Lock && header.size == 0) {
-                key.reset();
-                do { randombytes_buf(&generation, sizeof(generation)); } while (!generation);
-                clipboard.expire(true); reply(client.get(), 0);
-            } else if (header.operation == Forget && header.size == 0) {
-                key.reset();
-                do { randombytes_buf(&generation, sizeof(generation)); } while (!generation);
-                reply(client.get(), 0);
-            } else if (header.operation == Copy && header.size > 0 && header.size <= 65536) {
-                std::string value(header.size, '\0'); SecureStringGuard guard(value);
-                receive_data(client.get(), &value[0], value.size());
-                clipboard.copy(value); reply(client.get(), 0);
-            } else throw std::runtime_error("invalid session request");
-            last_request = Clock::now();
-        } catch (const std::exception& e) {
-            try { reply(client.get(), 2, std::string(e.what()).substr(0, 4096)); } catch (...) {}
+                worker->done = true;
+            });
         }
-    }
-    key.reset();
-    clipboard.expire(true);
+    } catch (...) { stopping = true; }
+    stopping = true;
+    listener.reset();
+    for (auto& worker : workers) if (worker->thread.joinable()) worker->thread.join();
+    timers.join();
+    service.lock();
+    { std::lock_guard<std::mutex> lock(clipboard_mutex); clipboard.expire(true); }
     return EXIT_SUCCESS;
 }

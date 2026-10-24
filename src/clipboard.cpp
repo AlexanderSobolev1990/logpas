@@ -1,5 +1,6 @@
 #include "clipboard.hpp"
 #include "secure_input.hpp"
+#include "io.hpp"
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -10,6 +11,8 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
+#include <spawn.h>
+extern char** environ;
 
 namespace {
 bool env_is_set(const char* name) {
@@ -55,23 +58,14 @@ std::vector<std::string> command_for(ClipboardBackend backend, bool primary, boo
     if (writing) return {"xclip", "-selection", primary ? "primary" : "clipboard"};
     return {"xclip", "-o", "-selection", primary ? "primary" : "clipboard"};
 }
-class Descriptor {
-public:
-    explicit Descriptor(int fd) : fd_(fd) {}
-    ~Descriptor() { close_now(); }
-    int get() const { return fd_; }
-    void close_now() { if (fd_ >= 0) close(fd_); fd_ = -1; }
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-private:
-    int fd_;
-};
+using Descriptor = OwnedFd;
 class Child {
 public:
     explicit Child(pid_t pid) : pid_(pid) {}
     ~Child() {
+        if (group_ > 0) kill(-group_, SIGKILL);
         if (pid_ > 0) {
-            kill(-pid_, SIGKILL); kill(pid_, SIGKILL);
+            kill(pid_, SIGKILL);
             while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
         }
     }
@@ -80,35 +74,38 @@ public:
         if (result == pid_) { pid_ = -1; return true; }
         return false;
     }
+    void release() { group_ = -1; }
 private:
     pid_t pid_;
+    pid_t group_ = pid_;
 };
 // A hung clipboard owner/helper must not block the agent's key expiration.
 // Secrets travel through stdin rather than shell text or process arguments.
 bool run_command(const std::vector<std::string>& args, bool writing,
-                 const std::string& input, std::string& output, bool finishing = false) {
+                 SecretView input, SecretBytes& output, bool finishing = false) {
     int descriptors[2];
     if (pipe2(descriptors, O_CLOEXEC) != 0) return false;
     Descriptor reader(descriptors[0]), writer(descriptors[1]);
     std::vector<char*> argv;
     for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
     argv.push_back(nullptr);
-    const pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        if (setpgid(0, 0) != 0) _exit(1);
-        const int null_fd = open("/dev/null", O_RDWR);
-        if (null_fd < 0 || dup2(writing ? reader.get() : null_fd, STDIN_FILENO) < 0 ||
-            dup2(writing ? null_fd : writer.get(), STDOUT_FILENO) < 0) _exit(1);
-        reader.close_now(); writer.close_now();
-        if (null_fd > 2) close(null_fd);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
+    OwnedFd null_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    if (null_fd.get() < 0) return false;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    if (posix_spawnattr_init(&attributes) != 0) { posix_spawn_file_actions_destroy(&actions); return false; }
+    int error = posix_spawn_file_actions_adddup2(&actions, writing ? reader.get() : null_fd.get(), STDIN_FILENO);
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, writing ? null_fd.get() : writer.get(), STDOUT_FILENO);
+    if (!error) error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+    if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
+    pid_t pid = -1;
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attributes, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    if (error) return false;
     Child child(pid);
-    // The child also establishes its group; this covers the scheduling race.
-    setpgid(pid, pid);
-    if (writing) reader.close_now(); else writer.close_now();
+    if (writing) reader.reset(); else writer.reset();
     Descriptor& pipe = writing ? writer : reader;
     const int flags = fcntl(pipe.get(), F_GETFL);
     if (flags < 0 || fcntl(pipe.get(), F_SETFL, flags | O_NONBLOCK) != 0) return false;
@@ -119,7 +116,7 @@ bool run_command(const std::vector<std::string>& args, bool writing,
     while (!exited || !transferred) {
         if ((!finishing && interruption_signal()) || std::chrono::steady_clock::now() >= deadline) return false;
         if (!exited) exited = child.finished(status);
-        if (writing && offset == input.size()) { pipe.close_now(); transferred = true; }
+        if (writing && offset == input.size()) { pipe.reset(); transferred = true; }
         if (transferred) { if (!exited) poll(nullptr, 0, 10); continue; }
         pollfd event{pipe.get(), static_cast<short>(writing ? POLLOUT : POLLIN), 0};
         const int ready = poll(&event, 1, 20);
@@ -136,43 +133,70 @@ bool run_command(const std::vector<std::string>& args, bool writing,
             if (n > 0) {
                 if (output.size() + static_cast<size_t>(n) > 65536) { sodium_memzero(bytes, sizeof(bytes)); return false; }
                 output.append(bytes, static_cast<size_t>(n));
-            } else if (n == 0) { pipe.close_now(); transferred = true; }
+            } else if (n == 0) { pipe.reset(); transferred = true; }
             else if (errno != EAGAIN && errno != EINTR) { sodium_memzero(bytes, sizeof(bytes)); return false; }
             sodium_memzero(bytes, sizeof(bytes));
         }
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const bool success = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (success) child.release(); // xclip/wl-copy may intentionally leave an owner process.
+    return success;
 }
-bool write_selection(ClipboardBackend backend, bool primary, const std::string& value, bool finishing = false) {
-    std::string unused;
+bool write_selection(ClipboardBackend backend, bool primary, SecretView value, bool finishing = false) {
+    SecretBytes unused;
     return run_command(command_for(backend, primary, true), true, value, unused, finishing);
 }
-bool read_selection(ClipboardBackend backend, bool primary, std::string& value, bool finishing) {
-    return run_command(command_for(backend, primary, false), false, "", value, finishing);
+bool read_selection(ClipboardBackend backend, bool primary, SecretBytes& value, bool finishing) {
+    return run_command(command_for(backend, primary, false), false, std::string(), value, finishing);
 }
 }
-void ClipboardQueue::copy(const std::string& value) {
+void ClipboardQueue::copy(SecretView value) {
     ClipboardBackend backend;
     if (!select_backend(backend)) throw std::runtime_error("clipboard backend not found: install xclip, xsel or wl-clipboard");
-    if (!write_selection(backend, false, value)) throw std::runtime_error("cannot write to clipboard (helper failed or timed out)");
+    // An unsuccessful helper may still have delivered the value. Retain its
+    // cleanup job before attempting the write, together with earlier jobs.
     schedule(backend, false, value);
-    if (write_selection(backend, true, value)) schedule(backend, true, value);
+    if (!write_selection(backend, false, value)) throw std::runtime_error("cannot confirm clipboard write (helper failed or timed out); cleanup remains scheduled");
+    confirmed(backend, false);
+    schedule(backend, true, value);
+    if (write_selection(backend, true, value)) confirmed(backend, true);
 }
-void ClipboardQueue::schedule(ClipboardBackend backend, bool primary, const std::string& value) {
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        if (it->backend == backend && it->primary == primary) it = jobs_.erase(it);
-        else ++it;
-    }
+void ClipboardQueue::schedule(ClipboardBackend backend, bool primary, SecretView value) {
+    if (jobs_.size() >= 32) throw std::runtime_error("too many unconfirmed clipboard writes; retry after cleanup");
     jobs_.emplace_back(backend, primary, value);
 }
-void ClipboardQueue::expire(bool force) {
-    const auto now = std::chrono::steady_clock::now();
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        if (!force && now < it->deadline) { ++it; continue; }
-        std::string current;
-        SecureStringGuard guard(current);
-        if (read_selection(it->backend, it->primary, current, force) && current == it->value)
-            write_selection(it->backend, it->primary, "", force);
-        it = jobs_.erase(it);
+void ClipboardQueue::confirmed(ClipboardBackend backend, bool primary) {
+    // The last job was confirmed; only then supersede previous candidates.
+    for (size_t i = 0; i + 1 < jobs_.size();) {
+        if (jobs_[i].backend == backend && jobs_[i].primary == primary) jobs_.erase(jobs_.begin() + i);
+        else ++i;
     }
+}
+bool ClipboardQueue::expire(bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    bool ok = true;
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        if (now >= it->hard_deadline) { it = jobs_.erase(it); ok = false; }
+        else { if (force) it->deadline = now; ++it; }
+    }
+    const auto budget = now + std::chrono::seconds(4);
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        if (std::chrono::steady_clock::now() >= budget) return false;
+        if (!force && now < it->deadline) { ++it; continue; }
+        SecretBytes current;
+        bool complete = false;
+        try {
+            const bool read = read_selection(it->backend, it->primary, current, force);
+            const bool matches = read && current.size() == it->value.size() &&
+                sodium_memcmp(current.data(), it->value.data(), current.size()) == 0;
+            complete = read && (!matches || write_selection(it->backend, it->primary, std::string(), force));
+        } catch (const std::exception&) { /* Treat helper setup/allocation failures as retryable. */ }
+        if (complete) { it = jobs_.erase(it); continue; }
+        ok = false;
+        if (++it->attempts >= 8) { it = jobs_.erase(it); continue; }
+        const unsigned delay = 1u << (it->attempts > 5 ? 5 : it->attempts - 1);
+        it->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(delay);
+        ++it;
+    }
+    return ok;
 }

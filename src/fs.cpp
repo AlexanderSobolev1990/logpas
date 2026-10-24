@@ -1,4 +1,8 @@
 #include "fs.hpp"
+#include "secure_input.hpp"
+#include "io.hpp"
+#include <chrono>
+#include <thread>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -14,20 +18,7 @@
 namespace {
 constexpr size_t MAX_VAULT_SIZE = 32 * 1024 * 1024;
 const char MAGIC[] = "LPASS01";
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd) : fd_(fd) {}
-    ~FileDescriptor() { if (fd_ >= 0) close(fd_); }
-    int get() const { return fd_; }
-    void finish() {
-        const int fd = fd_; fd_ = -1;
-        if (close(fd) != 0) throw std::runtime_error("cannot close vault file");
-    }
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-private:
-    int fd_;
-};
+using FileDescriptor = OwnedFd;
 class TemporaryPath {
 public:
     explicit TemporaryPath(std::string name) : path(std::move(name)) {}
@@ -113,10 +104,15 @@ VaultLock::VaultLock(bool exclusive) {
         fd_ = -1;
         throw std::runtime_error("cannot open vault lock");
     }
-    while (flock(fd_, exclusive ? LOCK_EX : LOCK_SH) != 0) {
-        const int error = errno;
-        close(fd_); fd_ = -1;
-        throw std::runtime_error(error == EINTR ? "vault lock interrupted" : "cannot lock vault");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        if (flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
+        if ((errno != EWOULDBLOCK && errno != EINTR) || interruption_signal() ||
+            std::chrono::steady_clock::now() >= deadline) {
+            close(fd_); fd_ = -1;
+            throw std::runtime_error("vault is busy or lock acquisition was interrupted");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
 VaultLock::~VaultLock() { if (fd_ >= 0) close(fd_); }
@@ -125,7 +121,7 @@ std::vector<unsigned char> make_salt() {
     randombytes_buf(salt.data(), salt.size());
     return salt;
 }
-bool read_vault(VaultData& data, bool backup) {
+static bool read_vault(VaultData& data, bool backup) {
     FileDescriptor fd(open(vault_path(backup).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (fd.get() < 0) {
         if (errno == ENOENT) return false;
@@ -147,7 +143,7 @@ bool read_vault(VaultData& data, bool backup) {
     data.stamp = stamp_of(st);
     return true;
 }
-void write_vault(const VaultData& data, bool keep_backup) {
+static SaveResult write_vault(const VaultData& data, bool keep_backup) {
     if (data.salt.size() != 16 || data.nonce.size() != 12 || data.tag.size() != 16 ||
         data.cipher.size() > MAX_VAULT_SIZE - 51) throw std::runtime_error("invalid vault data size");
     std::string pattern = storage_dir() + "/vault.tmp.XXXXXX";
@@ -177,7 +173,21 @@ void write_vault(const VaultData& data, bool keep_backup) {
     }
     if (rename(temporary.path.c_str(), vault_path().c_str()) != 0)
         throw std::runtime_error("cannot replace vault");
-    sync_directory();
+    try { sync_directory(); }
+    catch (...) { return SaveResult::DurabilityUncertain; }
+    return SaveResult::Durable;
+}
+VaultTransaction::VaultTransaction(bool exclusive, bool backup)
+    : lock_(exclusive), exclusive_(exclusive), exists_(false) {
+    exists_ = read_vault(data_, backup);
+}
+SaveResult VaultTransaction::save(VaultData& data, bool keep_backup) {
+    if (!exclusive_) throw std::logic_error("cannot write a read-only vault transaction");
+    const auto result = write_vault(data, keep_backup);
+    exists_ = true;
+    try { data.stamp = current_vault_stamp(); }
+    catch (...) { return SaveResult::DurabilityUncertain; }
+    return result;
 }
 void remove_legacy_key_cache() {
     DIR* dir = opendir(storage_dir().c_str());
