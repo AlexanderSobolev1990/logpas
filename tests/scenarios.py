@@ -17,6 +17,7 @@ import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -27,6 +28,231 @@ import regressions as base
 
 
 class Scenarios(base.Regressions):
+    def assert_fresh_form_revoked(self, args, prompt, value, repeat=None, import_form=False):
+        original = self.vault.read_bytes()
+        if import_form:
+            terminal = self.terminal(args)
+            terminal.expect('Current master password: ')
+            terminal.send(base.MASTER)
+        else:
+            terminal = self.auth(args)
+        terminal.expect(prompt)
+        self.assert_ok(self.command(['--lock']))
+        terminal.send(value)
+        if repeat:
+            terminal.expect(repeat)
+            terminal.send(value)
+        terminal.expect('Master password (session locked or expired): ')
+        self.assertEqual(self.vault.read_bytes(), original)
+        terminal.send_bytes(b'\x04')
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_lock_revokes_fresh_add_form(self):
+        self.assert_fresh_form_revoked(['--add', 'pending-fresh', 'user'], 'Entry password: ',
+                                       'secret', 'Repeat entry password: ')
+
+    def test_lock_revokes_fresh_update_form(self):
+        self.assert_fresh_form_revoked(['--upd', 'legacy-site', 'user'], 'Entry password: ',
+                                       'secret', 'Repeat entry password: ')
+
+    def test_lock_revokes_fresh_no_cache_form(self):
+        self.assert_fresh_form_revoked(['--add', 'pending-no-cache', 'user', '--no-cache'], 'Entry password: ',
+                                       'secret', 'Repeat entry password: ')
+
+    def test_lock_revokes_fresh_delete_confirmation(self):
+        self.assert_fresh_form_revoked(['--del', 'legacy-site'], 'Repeat master password: ', base.MASTER)
+
+    def test_lock_revokes_fresh_master_change_form(self):
+        self.assert_fresh_form_revoked(['--passwd'], 'New master password: ',
+                                       'new-master', 'Repeat new master password: ')
+
+    def test_lock_revokes_fresh_import_form(self):
+        source = self.root / 'source.json'
+        source.write_text('{"entries":[]}')
+        self.assert_fresh_form_revoked(['--enc', str(source)], 'New master password: ',
+                                       'new-master', 'Repeat new master password: ', import_form=True)
+
+    def test_revoked_fresh_form_can_authenticate_again(self):
+        terminal = self.auth(['--add', 'reauthenticated', 'user'])
+        terminal.expect('Entry password: ')
+        self.assert_ok(self.command(['--lock']))
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('secret')
+        terminal.expect('Master password (session locked or expired): ')
+        terminal.send(base.MASTER)
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertIn('reauthenticated', self.assert_ok(self.command(['--list'])))
+
+    def test_server_rejects_a_fresh_password_with_a_pre_lock_generation(self):
+        self.unlock()
+        self.rpc(1)
+        old_epoch = self.last_auth_epoch
+        original = self.vault.read_bytes()
+        self.assert_ok(self.command(['--lock']))
+        fields = [b'rpc-fresh', b'user', base.MASTER.encode(), b'', b'secret', b'']
+        result, _, _, _, payload = self.rpc(9, ticket=old_epoch, authenticated=True, fields=fields)
+        self.assertEqual(result, 1)
+        self.assertEqual(payload, b'')
+        self.assertEqual(self.vault.read_bytes(), original)
+        new_epoch = self.last_auth_epoch
+        self.assertNotEqual(old_epoch, new_epoch)
+        result, _, _, message, _ = self.rpc(9, ticket=new_epoch, authenticated=True, fields=fields)
+        self.assertEqual(result, 0, message)
+        self.assertIn('rpc-fresh', self.assert_ok(self.command(['--list'])))
+
+    def test_locked_agent_keeps_fresh_form_challenge_alive(self):
+        terminal = self.auth(['--add', 'slow-form', 'user'])
+        terminal.expect('Entry password: ')
+        time.sleep(2.5)  # Formerly a locked agent exited after two seconds.
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('secret')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+
+    def assert_new_vault_form_revoked(self, importing):
+        self.vault.unlink()
+        source = self.root / 'source.json'
+        source.write_text('{"entries":[]}')
+        terminal = self.terminal(['--enc', str(source)] if importing else ['--init'])
+        terminal.expect('New master password: ')
+        terminal.send('before-lock')
+        terminal.expect('Repeat new master password: ')
+        self.assert_ok(self.command(['--lock']))
+        terminal.send('before-lock')
+        terminal.expect('New master password: ')
+        self.assertFalse(self.vault.exists())
+        terminal.send('after-lock')
+        terminal.expect('Repeat new master password: ')
+        terminal.send('after-lock')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assert_ok(self.command(['--lock']))
+        code, output = self.auth(['--list'], 'after-lock').finish()
+        self.assertEqual(code, 0, output)
+
+    def test_lock_revokes_pending_init(self):
+        self.assert_new_vault_form_revoked(importing=False)
+
+    def test_lock_revokes_pending_import_to_new_vault(self):
+        self.assert_new_vault_form_revoked(importing=True)
+
+    def test_cancelled_request_waiting_for_file_lock_does_not_commit(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'cancelled-while-busy', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        with (self.vault_dir / 'vault.lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            terminal.send('secret')
+            time.sleep(0.35)
+            terminal.process.send_signal(signal.SIGINT)
+            code, output = terminal.finish()
+            self.assertEqual(code, 130, output)
+            self.assertIn('outcome is unknown', output)
+            self.assertEqual(self.vault.read_bytes(), original)
+        # A second mutation waits for the abandoned worker to leave the lock
+        # queue; even if it wins the lock first, it cannot resurrect the add.
+        result, _, _, message, _ = self.cached_rpc(9, 'after-cancel', 'user', 'secret')
+        self.assertEqual(result, 0, message)
+        listing = self.assert_ok(self.command(['--list']))
+        self.assertNotIn('cancelled-while-busy', listing)
+        self.assertIn('after-cancel', listing)
+
+    def assert_cancel_during_save(self, phase, saved):
+        self.env['LOGPAS_TEST_PAUSE_AT'] = phase
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'interrupted-save', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('secret')
+        end = time.monotonic() + 8
+        while not (self.root / 'save-paused').exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue((self.root / 'save-paused').exists(), terminal.output)
+        terminal.process.send_signal(signal.SIGINT)
+        code, output = terminal.finish()
+        self.assertEqual(code, 130, output)
+        self.assertIn('outcome is unknown', output)
+        (self.root / 'save-resume').touch()
+        # Reading takes the same file lock, so the interrupted save finishes
+        # before we check the contents rather than relying on a fixed sleep.
+        listing = self.assert_ok(self.command(['--list']))
+        self.assertEqual('interrupted-save' in listing, saved)
+        self.assertEqual(self.vault.read_bytes() == original, not saved)
+        self.assertFalse(list(self.vault_dir.glob('vault.tmp.*')))
+
+    def test_cancel_before_backup_preserves_original(self):
+        self.assert_cancel_during_save('temp-synced', saved=False)
+
+    def test_cancel_after_backup_finishes_atomic_save_and_warns(self):
+        self.assert_cancel_during_save('before-replace', saved=True)
+
+    def test_show_escapes_terminal_controls_and_preserves_raw_copy(self):
+        password = '\x1b]52;c;U1lOVEhFVElDLU9OTFk=\x07\r\n\t\x00\x7f\u009b\\🔐'
+        self.import_entries([{'site': 'controls', 'login': 'user', 'password': password}])
+        expected = r'\x1b]52;c;U1lOVEhFVElDLU9OTFk=\x07\r\n\t\x00\x7f\u009b\\🔐'
+        self.assertEqual(self.assert_ok(self.command(['--show', 'controls'])), 'user\n' + expected + '\n')
+        terminal = self.terminal(['--show', 'controls'])
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertNotIn('\x1b', output)
+        self.assertNotIn('\x07', output)
+        self.assert_ok(self.command(['--cp', 'controls']))
+        self.assertEqual((self.root / 'clipboard').read_bytes(), password.encode())
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'')
+
+    def test_xsel_rejects_nul_before_touching_either_selection(self):
+        self.import_entries([{'site': 'nul', 'login': 'user', 'password': 'before\x00after'}])
+        self.stop_agent()
+        helper = self.root / 'fakebin/xclip'
+        # Model the real xsel bug. Its successful write would store a prefix.
+        script = helper.read_text().replace("'primary' in sys.argv", "'--primary' in sys.argv").replace("'-o' in sys.argv", "'--output' in sys.argv")
+        script = script.replace('sys.stdin.buffer.read()', "sys.stdin.buffer.read().split(b'\\x00')[0]")
+        helper.unlink()
+        helper = self.root / 'fakebin/xsel'
+        helper.write_text(script)
+        helper.chmod(0o700)
+        self.env['PATH'] = str(helper.parent)
+        self.unlock()
+        for selection in ['clipboard', 'primary']:
+            (self.root / selection).write_bytes(b'user-value')
+        result = self.command(['--cp', 'nul'])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('xsel cannot copy', result.stderr)
+        self.assert_ok(self.command(['--lock']))
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_bytes(), b'user-value')
+
+    def test_stdout_failure_is_reported_for_results_and_early_commands(self):
+        self.unlock()
+        for args in [['--show', 'legacy-site'], ['--list'], ['--help'], ['--ver'], ['--gen', '32'], ['--lock']]:
+            with self.subTest(args=args), open('/dev/full', 'wb') as output:
+                result = subprocess.run([base.APP] + args, env=self.env, stdin=subprocess.DEVNULL,
+                                        stdout=output, stderr=subprocess.PIPE, timeout=15)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b'cannot write stdout', result.stderr)
+
+    def test_closed_stdout_pipe_is_reported(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([base.APP, '--gen', '32'], env=self.env, stdin=subprocess.DEVNULL,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=15)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b'cannot write stdout', result.stderr)
+
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
@@ -66,7 +292,7 @@ class Scenarios(base.Regressions):
         for site, (login, password) in model.items():
             result, _, _, message, payload = self.cached_rpc(12, site)
             self.assertEqual(result, 0, message)
-            self.assertEqual(payload.decode(), login + '\n' + password + '\n')
+            self.assertEqual(payload.decode(), login.replace('\\', '\\\\') + '\n' + password.replace('\\', '\\\\') + '\n')
 
     def test_help_and_version_have_no_storage_side_effects(self):
         shutil.rmtree(self.vault_dir)
@@ -205,7 +431,7 @@ class Scenarios(base.Regressions):
     def test_import_escaped_password_roundtrips_exactly(self):
         password = 'new\nline\tquote"slash\\nul\0emoji🔐'
         self.import_entries([{'site': 'escaped', 'login': 'user', 'password': password}])
-        self.assertEqual(self.assert_ok(self.command(['--show', 'escaped'])), 'user\n' + password + '\n')
+        self.assertEqual(self.assert_ok(self.command(['--show', 'escaped'])), 'user\nnew\\nline\\tquote"slash\\\\nul\\x00emoji🔐\n')
         code, output = self.auth(['--dec']).finish()
         self.assertEqual(code, 0, output)
         self.assertEqual(json.loads((self.vault_dir / 'vault.json').read_text())['entries'][0]['password'], password)
@@ -516,10 +742,10 @@ else:
 
     def test_protocol_oversized_fields_and_flags_are_rejected(self):
         self.unlock()
-        path = next(self.runtime.glob('logpas/*-v3.sock'))
-        frames = [struct.pack('<IIIIQ', 0x4c505333, 1, timeout, flags, 0)
+        path = next(self.runtime.glob('logpas/*-v4.sock'))
+        frames = [struct.pack('<IIIIQ', 0x4c505334, 1, timeout, flags, 0)
                   for timeout, flags in [(3601, 0), (120, 2), (0xffffffff, 0)]]
-        frames += [struct.pack('<IIIIQ', 0x4c505333, 12, 120, 0, 0) + struct.pack('<I', 0xffffffff)]
+        frames += [struct.pack('<IIIIQ', 0x4c505334, 12, 120, 0, 0) + struct.pack('<I', 0xffffffff)]
         for frame in frames:
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(4)
@@ -539,7 +765,7 @@ else:
                         break
                     response += chunk
                 self.assertGreaterEqual(len(response), 8)
-                self.assertEqual(struct.unpack('<II', response[:8]), (0x4c505333, 2))
+                self.assertEqual(struct.unpack('<II', response[:8]), (0x4c505334, 2))
                 self.assertNotIn(b'legacy-secret', response)
         self.assert_ok(self.command(['--list']))
 
@@ -771,7 +997,7 @@ else:
 
     def test_protocol_worker_saturation_recovers(self):
         self.unlock(timeout=2)
-        path = next(self.runtime.glob('logpas/*-v3.sock'))
+        path = next(self.runtime.glob('logpas/*-v4.sock'))
         clients = []
         try:
             for _ in range(8):

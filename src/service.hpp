@@ -28,6 +28,7 @@ struct Request {
 struct Response {
     Result result = Result::Ok;
     std::uint64_t ticket = 0;
+    std::uint64_t auth_epoch = 0;
     unsigned flags = 0; // 1: primary exists, 2: backup exists
     SecretBytes payload;
     std::string message;
@@ -39,7 +40,7 @@ class VaultService {
 public:
     VaultService(ClipboardQueue& clipboard, std::mutex& clipboard_mutex);
     Response info();
-    Response execute(Request& request);
+    Response execute(Request& request, int client_fd = -1);
     void lock();
     void expire();
     bool idle();
@@ -47,13 +48,14 @@ private:
     using Clock = std::chrono::steady_clock;
     void expire_locked();
     void invalidate_locked();
-    Response run(Request& request);
+    Response run(Request& request, int client_fd);
+    Response need_auth();
     std::mutex mutex_;
     SecureKey key_, recovery_key_;
     VaultStamp stamp_{}, recovery_stamp_{}, recovery_primary_{};
     bool recovery_primary_exists_ = false;
-    Clock::time_point deadline_{}, recovery_deadline_{};
-    std::uint64_t epoch_ = 0, recovery_ticket_ = 0;
+    Clock::time_point deadline_{}, recovery_deadline_{}, challenge_deadline_{};
+    std::uint64_t epoch_ = 0, auth_epoch_ = 0, recovery_ticket_ = 0;
     ClipboardQueue& clipboard_;
     std::mutex& clipboard_mutex_;
 };

@@ -153,6 +153,10 @@ bool read_selection(ClipboardBackend backend, bool primary, SecretBytes& value, 
 void ClipboardQueue::copy(SecretView value) {
     ClipboardBackend backend;
     if (!select_backend(backend)) throw std::runtime_error("clipboard backend not found: install xclip, xsel or wl-clipboard");
+    // xsel reports success after silently truncating at NUL. Such a prefix
+    // cannot be compared safely with our cleanup candidate afterwards.
+    if (backend == ClipboardBackend::Xsel && std::memchr(value.data(), '\0', value.size()))
+        throw std::runtime_error("xsel cannot copy a value containing a NUL byte; use xclip or wl-clipboard");
     // An unsuccessful helper may still have delivered the value. Retain its
     // cleanup job before attempting the write, together with earlier jobs.
     schedule(backend, false, value);

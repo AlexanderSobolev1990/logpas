@@ -16,6 +16,11 @@
 #endif
 
 namespace {
+int finish_output() {
+    std::cout.flush();
+    if (!std::cout) throw std::runtime_error("cannot write stdout");
+    return EXIT_SUCCESS;
+}
 Password read_secret_twice(const std::string& first, const std::string& second) {
     Password value = read_password(first);
     Password repeat = read_password(second);
@@ -80,7 +85,7 @@ int run_cli(int argc, char** argv) {
     (
         "show",
         po::value<std::string>(),
-        "Show 'login' and 'password' for specified 'site'.\n"
+        "Show 'login' and 'password' for specified 'site' (control characters escaped).\n"
         "Usage:\n"
         "   logpas --show <site>"
     )
@@ -160,7 +165,7 @@ int run_cli(int argc, char** argv) {
     po::notify(vm);
     if (vm.count("help") || argc == 1) {
         desc.print(std::cout, 20); std::cout << std::endl;
-        return EXIT_SUCCESS;
+        return finish_output();
     }
     const std::pair<const char*, Command> operations[] = {
         {"init", Command::Init}, {"recover", Command::ValidateBackup}, {"passwd", Command::ChangePassword},
@@ -173,12 +178,12 @@ int run_cli(int argc, char** argv) {
     Request request;
     for (const auto& operation : operations) if (vm.count(operation.first)) { ++commands; request.command = operation.second; }
     if (commands != 1) throw std::runtime_error("specify exactly one command (see --help)");
-    if (vm.count("ver")) { std::cout << LOGPAS_VERSION << std::endl; return EXIT_SUCCESS; }
+    if (vm.count("ver")) { std::cout << LOGPAS_VERSION << std::endl; return finish_output(); }
     if (vm.count("gen")) {
         const int length = vm["gen"].as<int>();
         if (length < 1 || length > 4096) throw std::runtime_error("password length must be between 1 and 4096");
         std::string generated = generate_password(static_cast<size_t>(length)); SecureStringGuard guard(generated);
-        std::cout << generated << std::endl; return EXIT_SUCCESS;
+        std::cout << generated << std::endl; return finish_output();
     }
     if (vm.count("add") || vm.count("upd")) {
         const auto& values = vm[vm.count("add") ? "add" : "upd"].as<std::vector<std::string>>();
@@ -191,7 +196,7 @@ int run_cli(int argc, char** argv) {
     if (request.command == Command::Lock) {
         auto response = session_request(request, false); check_response(response);
         std::cout << (response.message.empty() ? "vault locked" : response.message) << std::endl;
-        return EXIT_SUCCESS;
+        return finish_output();
     }
     const char* setting = std::getenv("LOGPAS_CACHE_SECONDS");
     request.timeout = vm.count("no-cache") ? 0 :
@@ -202,7 +207,8 @@ int run_cli(int argc, char** argv) {
     }
     Request query;
     auto info = session_request(query); check_response(info);
-    request.ticket = info.ticket;
+    request.ticket = request.command == Command::Init || requires_fresh_password(request.command) ||
+        !request.timeout || !info.ticket ? info.auth_epoch : info.ticket;
     if (request.command == Command::Init) {
         if (info.flags & 1) throw std::runtime_error("vault already exists");
         if (info.flags & 2) throw std::runtime_error("backup exists; use --recover");
@@ -241,8 +247,13 @@ int run_cli(int argc, char** argv) {
         response = session_request(request);
         if (response.result != Result::NeedAuth) break;
         if (request.command == Command::Recover) throw std::runtime_error("backup authorization expired or was locked; restart --recover");
-        request.password = read_password("Master password (session locked or expired): ");
-        request.authenticated = true; request.ticket = 0;
+        request.ticket = response.auth_epoch;
+        if (request.command == Command::Init || (request.command == Command::Import && !(info.flags & 1))) {
+            request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
+        } else {
+            request.password = read_password("Master password (session locked or expired): ");
+            request.authenticated = true;
+        }
     }
     check_response(response);
     if (request.command == Command::Export) {
@@ -264,5 +275,5 @@ int run_cli(int argc, char** argv) {
         std::cerr << "warning: " << response.message << std::endl; return 3;
     }
     if (!response.message.empty()) std::cout << response.message << std::endl;
-    return EXIT_SUCCESS;
+    return finish_output();
 }

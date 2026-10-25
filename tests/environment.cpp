@@ -17,6 +17,17 @@ extern "C" ssize_t __real_write(int, const void*, size_t);
 extern "C" int __real_link(const char*, const char*);
 extern "C" int __real_close(int);
 static std::atomic<bool> replaced{false};
+static void pause_save(const char* phase) {
+    const char* pause = __real_getenv("LOGPAS_TEST_PAUSE_AT");
+    const char* root = __real_getenv("LOGPAS_TEST_HOME");
+    if (!pause || !root || std::strcmp(pause, phase) != 0) return;
+    char ready[4096], resume[4096];
+    std::snprintf(ready, sizeof(ready), "%s/save-paused", root);
+    std::snprintf(resume, sizeof(resume), "%s/save-resume", root);
+    const int fd = __real_open(ready, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) __real_close(fd);
+    for (unsigned attempt = 0; attempt < 500 && access(resume, F_OK) != 0; ++attempt) usleep(20000);
+}
 static bool save_fault(const char* phase) {
     const char* fault = __real_getenv("LOGPAS_TEST_SAVE_FAULT");
     return fault && std::strcmp(fault, phase) == 0;
@@ -40,6 +51,7 @@ extern "C" char* __wrap_getenv(const char* name) {
     return __real_getenv(name);
 }
 extern "C" int __wrap_rename(const char* source, const char* destination) {
+    if (std::strstr(source, "/vault.tmp.")) pause_save("before-replace");
     if ((save_fault("rename-backup") && std::strstr(source, "/vault.bak.tmp")) ||
         (save_fault("replace") && std::strstr(source, "/vault.tmp."))) {
         errno = EIO; return -1;
@@ -60,7 +72,9 @@ extern "C" int __wrap_fsync(int fd) {
     if (__real_getenv("LOGPAS_TEST_SYNC_ERROR") && replaced && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
         errno = EIO; return -1;
     }
-    return __real_fsync(fd);
+    const int result = __real_fsync(fd);
+    if (result == 0 && temporary_vault(fd)) pause_save("temp-synced");
+    return result;
 }
 extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size) {
     if (save_fault("write-temp") && temporary_vault(fd)) { errno = ENOSPC; return -1; }

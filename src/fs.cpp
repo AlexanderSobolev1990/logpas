@@ -95,7 +95,7 @@ VaultStamp current_vault_stamp() {
     check_regular(st);
     return stamp_of(st);
 }
-VaultLock::VaultLock(bool exclusive) {
+VaultLock::VaultLock(bool exclusive, int client_fd) {
     ensure_storage();
     fd_ = open((storage_dir() + "/vault.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     struct stat st{};
@@ -105,15 +105,16 @@ VaultLock::VaultLock(bool exclusive) {
         throw std::runtime_error("cannot open vault lock");
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (;;) {
-        if (flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
-        if ((errno != EWOULDBLOCK && errno != EINTR) || interruption_signal() ||
-            std::chrono::steady_clock::now() >= deadline) {
-            close(fd_); fd_ = -1;
-            throw std::runtime_error("vault is busy or lock acquisition was interrupted");
+    try {
+        for (;;) {
+            check_client_connected(client_fd);
+            if (flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
+            if ((errno != EWOULDBLOCK && errno != EINTR) || interruption_signal() ||
+                std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("vault is busy or lock acquisition was interrupted");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    } catch (...) { close(fd_); fd_ = -1; throw; }
 }
 VaultLock::~VaultLock() { if (fd_ >= 0) close(fd_); }
 std::vector<unsigned char> make_salt() {
@@ -143,7 +144,7 @@ static bool read_vault(VaultData& data, bool backup) {
     data.stamp = stamp_of(st);
     return true;
 }
-static SaveResult write_vault(const VaultData& data, bool keep_backup) {
+static SaveResult write_vault(const VaultData& data, bool keep_backup, int client_fd) {
     if (data.salt.size() != 16 || data.nonce.size() != 12 || data.tag.size() != 16 ||
         data.cipher.size() > MAX_VAULT_SIZE - 51) throw std::runtime_error("invalid vault data size");
     std::string pattern = storage_dir() + "/vault.tmp.XXXXXX";
@@ -160,6 +161,9 @@ static SaveResult write_vault(const VaultData& data, bool keep_backup) {
     write_all(fd.get(), data.cipher.data(), data.cipher.size());
     if (fsync(fd.get()) != 0) throw std::runtime_error("cannot sync temporary vault");
     fd.finish();
+    // Cancellation is still safe here: only a temporary encrypted file was
+    // written. Once backup/replacement starts, finish the atomic transaction.
+    check_client_connected(client_fd);
     if (keep_backup && vault_exists()) {
         // Preserve the old inode while vault.enc remains available. Each
         // rename is atomic, and the backup is durable before replacing it.
@@ -177,13 +181,15 @@ static SaveResult write_vault(const VaultData& data, bool keep_backup) {
     catch (...) { return SaveResult::DurabilityUncertain; }
     return SaveResult::Durable;
 }
-VaultTransaction::VaultTransaction(bool exclusive, bool backup)
-    : lock_(exclusive), exclusive_(exclusive), exists_(false) {
+VaultTransaction::VaultTransaction(bool exclusive, bool backup, int client_fd)
+    : lock_(exclusive, client_fd), client_fd_(client_fd), exclusive_(exclusive), exists_(false) {
+    check_client_connected(client_fd_);
     exists_ = read_vault(data_, backup);
 }
 SaveResult VaultTransaction::save(VaultData& data, bool keep_backup) {
     if (!exclusive_) throw std::logic_error("cannot write a read-only vault transaction");
-    const auto result = write_vault(data, keep_backup);
+    check_client_connected(client_fd_);
+    const auto result = write_vault(data, keep_backup, client_fd_);
     exists_ = true;
     try { data.stamp = current_vault_stamp(); }
     catch (...) { return SaveResult::DurabilityUncertain; }

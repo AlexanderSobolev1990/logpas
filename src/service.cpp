@@ -2,6 +2,7 @@
 #include "crypto.hpp"
 #include "vault.hpp"
 #include "secure_input.hpp"
+#include "io.hpp"
 #include <utility>
 
 namespace {
@@ -9,12 +10,6 @@ std::uint64_t nonce() {
     std::uint64_t value = 0;
     do { randombytes_buf(&value, sizeof(value)); } while (!value);
     return value;
-}
-Response need_auth() {
-    Response response;
-    response.result = Result::NeedAuth;
-    response.message = "session locked, expired or changed; enter the master password";
-    return response;
 }
 void decrypt(Vault& vault, const VaultData& data, const SecureKey& key) {
     auto plain = decrypt_data(data.cipher, key, data.nonce, data.tag);
@@ -36,6 +31,35 @@ void mark_save(Response& response, SaveResult result) {
 void append_line(SecretBytes& output, const std::string& value) {
     output.append(value); output.push_back('\n');
 }
+void append_display_line(SecretBytes& output, const std::string& value) {
+    const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < value.size();) {
+        const auto c = static_cast<unsigned char>(value[i]);
+        if (c == '\\') { output.append("\\\\", 2); ++i; continue; }
+        if (c == '\n' || c == '\r' || c == '\t') {
+            output.push_back('\\'); output.push_back(c == '\n' ? 'n' : c == '\r' ? 'r' : 't'); ++i; continue;
+        }
+        size_t length = c < 0x80 ? 1 : c >= 0xc2 && c <= 0xdf ? 2 :
+            c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+        unsigned code = length == 1 ? c : length == 2 ? c & 0x1f : length == 3 ? c & 0x0f : c & 7;
+        bool valid = length && length <= value.size() - i;
+        for (size_t j = 1; valid && j < length; ++j) {
+            const auto next = static_cast<unsigned char>(value[i + j]);
+            valid = (next & 0xc0) == 0x80;
+            code = (code << 6) | (next & 0x3f);
+        }
+        valid = valid && !(length == 3 && code < 0x800) && !(length == 4 && code < 0x10000) &&
+            !(code >= 0xd800 && code <= 0xdfff) && code <= 0x10ffff;
+        if (!valid || c < 32 || c == 127) {
+            const char escaped[] = {'\\', 'x', hex[c >> 4], hex[c & 15]};
+            output.append(escaped, sizeof(escaped)); ++i;
+        } else if (code >= 0x80 && code <= 0x9f) {
+            const char escaped[] = {'\\', 'u', '0', '0', hex[code >> 4], hex[code & 15]};
+            output.append(escaped, sizeof(escaped)); i += length;
+        } else { output.append(value.data() + i, length); i += length; }
+    }
+    output.push_back('\n');
+}
 }
 bool mutates_vault(Command command) {
     return command == Command::Init || command == Command::Recover || command == Command::Import ||
@@ -46,7 +70,7 @@ bool requires_fresh_password(Command command) {
            command == Command::ChangePassword || command == Command::ValidateBackup || command == Command::Import;
 }
 VaultService::VaultService(ClipboardQueue& clipboard, std::mutex& clipboard_mutex)
-    : epoch_(nonce()), clipboard_(clipboard), clipboard_mutex_(clipboard_mutex) {}
+    : epoch_(nonce()), auth_epoch_(nonce()), clipboard_(clipboard), clipboard_mutex_(clipboard_mutex) {}
 void VaultService::invalidate_locked() {
     key_.reset(); recovery_key_.reset(); recovery_ticket_ = 0; epoch_ = nonce();
 }
@@ -67,10 +91,20 @@ void VaultService::expire() {
 void VaultService::lock() {
     std::lock_guard<std::mutex> lock(mutex_);
     invalidate_locked();
+    auth_epoch_ = nonce();
 }
 bool VaultService::idle() {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-    return lock.owns_lock() && !key_ && !recovery_key_;
+    return lock.owns_lock() && !key_ && !recovery_key_ && Clock::now() >= challenge_deadline_;
+}
+Response VaultService::need_auth() {
+    // Keep this challenge's agent alive while the user enters a password.
+    // This retains only a random generation identifier, never a key.
+    challenge_deadline_ = Clock::now() + std::chrono::seconds(120);
+    Response response;
+    response.result = Result::NeedAuth; response.auth_epoch = auth_epoch_;
+    response.message = "session locked, expired or changed; enter the master password";
+    return response;
 }
 Response VaultService::info() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -78,19 +112,25 @@ Response VaultService::info() {
     Response response;
     response.flags = (vault_exists() ? 1u : 0u) | (vault_exists(true) ? 2u : 0u);
     if (key_) response.ticket = epoch_;
+    response.auth_epoch = auth_epoch_;
+    challenge_deadline_ = Clock::now() + std::chrono::seconds(120);
     return response;
 }
-Response VaultService::execute(Request& request) {
+Response VaultService::execute(Request& request, int client_fd) {
     try {
         if (request.timeout > 3600) throw std::runtime_error("invalid session timeout");
         if (request.command == Command::Info) return info();
-        if (request.command == Command::Lock || request.command == Command::Forget) { lock(); return Response{}; }
-        return run(request);
+        if (request.command == Command::Lock) { lock(); return Response{}; }
+        if (request.command == Command::Forget) {
+            std::lock_guard<std::mutex> state(mutex_);
+            invalidate_locked(); return Response{};
+        }
+        return run(request, client_fd);
     } catch (const std::exception& error) {
         Response response; response.result = Result::Error; response.message = error.what(); return response;
     }
 }
-Response VaultService::run(Request& request) {
+Response VaultService::run(Request& request, int client_fd) {
     Response response;
     Vault imported;
     if (request.command == Command::Import) imported.parse_json(request.json);
@@ -103,9 +143,14 @@ Response VaultService::run(Request& request) {
     {
         // Wait for the file lock without holding the session mutex: another
         // process cannot prevent the expiry thread from wiping an idle key.
-        VaultTransaction transaction(mutates_vault(request.command), backup);
+        VaultTransaction transaction(mutates_vault(request.command), backup, client_fd);
         std::unique_lock<std::mutex> state(mutex_);
+        check_client_connected(client_fd);
         expire_locked();
+        // A password captured before --lock is stale too. Check this before
+        // deriving a key, clearing a no-cache session or changing any files.
+        if ((request.authenticated || request.command == Command::Init || request.command == Command::Import) &&
+            request.ticket != auth_epoch_) return need_auth();
         VaultData data = transaction.data();
         if (request.command == Command::Init) {
             if (transaction.exists()) throw std::runtime_error("vault already exists");
@@ -180,7 +225,7 @@ Response VaultService::run(Request& request) {
                 const Entry* entry = vault.find(request.site);
                 if (!entry) throw std::runtime_error("entry not found");
                 if (copying) response.payload.append(request.command == Command::CopyPassword ? entry->password : entry->login);
-                else { append_line(response.payload, entry->login); append_line(response.payload, entry->password); }
+                else { append_display_line(response.payload, entry->login); append_display_line(response.payload, entry->password); }
             } else if (request.command == Command::List || request.command == Command::Search) {
                 for (const auto& site : vault.search_sites(request.command == Command::Search ? request.site : ""))
                     append_line(response.payload, site);
@@ -207,6 +252,7 @@ Response VaultService::run(Request& request) {
             expire_locked();
             if (epoch_ != authorized_epoch) return need_auth();
         }
+        check_client_connected(client_fd);
         clipboard_.copy(response.payload);
     }
     response.payload.clear();

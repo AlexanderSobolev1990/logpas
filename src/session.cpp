@@ -26,7 +26,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using Fd = OwnedFd;
-constexpr std::uint32_t MAGIC = 0x4c505333;
+constexpr std::uint32_t MAGIC = 0x4c505334;
 constexpr size_t MAX_JSON = 32 * 1024 * 1024;
 void check_peer(int fd) {
     struct ucred credentials{};
@@ -65,7 +65,7 @@ std::string socket_path() {
     unsigned char hash[16];
     crypto_generichash(hash, sizeof(hash), reinterpret_cast<const unsigned char*>(identity.data()), identity.size(), nullptr, 0);
     char hex[33]; sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
-    return directory + "/" + hex + "-v3.sock";
+    return directory + "/" + hex + "-v4.sock";
 }
 sockaddr_un address_of(const std::string& path) {
     sockaddr_un address{}; address.sun_family = AF_UNIX;
@@ -204,7 +204,7 @@ Request receive_request(int fd) {
 void send_response(int fd, const Response& response) {
     SocketStream stream(fd, 5);
     stream.put32(MAGIC); stream.put32(static_cast<std::uint32_t>(response.result));
-    stream.put32(response.flags); stream.put64(response.ticket);
+    stream.put32(response.flags); stream.put64(response.ticket); stream.put64(response.auth_epoch);
     const auto message = response.message.substr(0, 4096);
     put_field(stream, message.data(), message.size());
     put_field(stream, response.payload.data(), response.payload.size());
@@ -216,6 +216,7 @@ Response receive_response(int fd) {
     const auto result = stream.get32();
     if (result > static_cast<unsigned>(Result::DurabilityUncertain)) throw std::runtime_error("invalid session result");
     response.result = static_cast<Result>(result); response.flags = stream.get32(); response.ticket = stream.get64();
+    response.auth_epoch = stream.get64();
     get_text(stream, response.message, 4096); get_field(stream, response.payload, MAX_JSON);
     return response;
 }
@@ -237,9 +238,18 @@ struct BackgroundThreads {
 Response session_request(Request& request, bool start) {
     Fd fd = connection(start);
     if (fd.get() < 0) return Response{};
-    send_request(fd.get(), request);
-    request.password.clear();
-    return receive_response(fd.get());
+    try {
+        send_request(fd.get(), request);
+        request.password.clear();
+        return receive_response(fd.get());
+    } catch (const std::exception& error) {
+        request.password.clear();
+        // Losing the reply cannot prove that the agent did not save. Keep
+        // signal exit codes while making the uncertain outcome explicit.
+        if (mutates_vault(request.command))
+            throw std::runtime_error(std::string("vault operation outcome is unknown; reload the vault before retrying: ") + error.what());
+        throw;
+    }
 }
 int run_session_agent(int ready_fd) {
     if (ready_fd < 3) return EXIT_FAILURE;
@@ -309,7 +319,7 @@ int run_session_agent(int ready_fd) {
             worker->thread = std::thread([&, worker, connection = std::move(client)]() mutable {
                 try {
                     auto request = receive_request(connection.get());
-                    auto response = service.execute(request);
+                    auto response = service.execute(request, connection.get());
                     if (request.command == Command::Lock) {
                         std::lock_guard<std::mutex> lock(clipboard_mutex);
                         if (!clipboard.expire(true)) response.message = clipboard.empty() ?

@@ -29,6 +29,16 @@ private:
     int fd_;
 };
 
+// Clients keep both halves of the connection open until the response. A
+// disconnected client must not leave a queued vault mutation behind.
+inline void check_client_connected(int fd) {
+    if (fd < 0) return;
+    char byte;
+    const ssize_t count = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+        throw std::runtime_error("request cancelled: client disconnected before saving");
+}
+
 // One absolute deadline covers the entire frame, including all partial reads.
 class SocketStream {
 public:

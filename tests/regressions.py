@@ -183,8 +183,8 @@ else:
 
     def rpc(self, command, ticket=0, authenticated=False, fields=None, timeout=120):
         fields = fields or [b''] * 6
-        path = next(self.runtime.glob('logpas/*-v3.sock'))
-        frame = struct.pack('<IIIIQ', 0x4c505333, command, timeout, int(authenticated), ticket)
+        path = next(self.runtime.glob('logpas/*-v4.sock'))
+        frame = struct.pack('<IIIIQ', 0x4c505334, command, timeout, int(authenticated), ticket)
         frame += b''.join(struct.pack('<I', len(value)) + value for value in fields)
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(10)
@@ -198,8 +198,8 @@ else:
                         raise AssertionError('truncated RPC response')
                     data += chunk
                 return data
-            magic, result, flags, token = struct.unpack('<IIIQ', receive(20))
-            self.assertEqual(magic, 0x4c505333)
+            magic, result, flags, token, self.last_auth_epoch = struct.unpack('<IIIQQ', receive(28))
+            self.assertEqual(magic, 0x4c505334)
             message = receive(struct.unpack('<I', receive(4))[0])
             payload = receive(struct.unpack('<I', receive(4))[0])
             return result, flags, token, message, payload
@@ -248,11 +248,11 @@ else:
 
     def test_slow_request_does_not_pin_the_key(self):
         self.unlock(timeout=2)
-        path = next(self.runtime.glob('logpas/*-v3.sock'))
+        path = next(self.runtime.glob('logpas/*-v4.sock'))
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(path))
             pid = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-            header = struct.pack('<IIIIQ', 0x4c505333, 1, 120, 0, 0)
+            header = struct.pack('<IIIIQ', 0x4c505334, 1, 120, 0, 0)
             for value in header[:4]:
                 try:
                     client.sendall(bytes([value]))
@@ -325,9 +325,9 @@ else:
 
     def test_malformed_protocol_frames_are_bounded(self):
         self.unlock()
-        path = next(self.runtime.glob('logpas/*-v3.sock'))
+        path = next(self.runtime.glob('logpas/*-v4.sock'))
         rng = random.Random(20261024)
-        frames = [struct.pack('<I', 0x4c505332), struct.pack('<II', 0x4c505333, 999)]
+        frames = [struct.pack('<I', 0x4c505332), struct.pack('<II', 0x4c505334, 999)]
         frames += [bytes(rng.randrange(256) for _ in range(rng.randrange(1, 80))) for _ in range(24)]
         for frame in frames:
             with socket.socket(socket.AF_UNIX) as client:
