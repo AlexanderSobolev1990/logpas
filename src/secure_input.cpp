@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <atomic>
 #include <cerrno>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 
@@ -32,13 +33,24 @@ public:
         if (set_terminal(term) != 0) throw std::runtime_error("cannot configure secure terminal input");
         changed_ = true;
     }
-    ~TerminalInputGuard() { if (changed_) set_terminal(old_); }
+    ~TerminalInputGuard() {
+        // Errors can also arise between reads (mismatch, RPC or save errors).
+        // Drop pasted secrets before restoring the shell's input mode.
+        if (std::uncaught_exception()) discard_pending();
+        restore();
+    }
+    bool hidden() const { return changed_; }
+    bool restore() {
+        if (changed_ && set_terminal(old_) != 0) return false;
+        changed_ = false;
+        return true;
+    }
     bool erase(unsigned char c) const { return matches(VERASE, c) || c == '\b' || c == 127; }
     bool kill_line(unsigned char c) const { return matches(VKILL, c); }
     bool kill_word(unsigned char c) const { return (old_.c_lflag & IEXTEN) && matches(VWERASE, c); }
     bool cancel(unsigned char c) const { return matches(VEOF, c); }
     void discard_pending() const {
-        if (changed_) while (tcflush(STDIN_FILENO, TCIFLUSH) != 0 && errno == EINTR) {}
+        while (tcflush(STDIN_FILENO, TCIFLUSH) != 0 && errno == EINTR) {}
     }
 private:
     bool matches(size_t index, unsigned char c) const {
@@ -128,12 +140,13 @@ void install_signal_handlers() {
 int interruption_signal() { return interrupted.load(std::memory_order_relaxed); }
 void check_interruption() { if (interrupted.load(std::memory_order_relaxed)) throw std::runtime_error("interrupted"); }
 struct PasswordInput::State {
-    TerminalInputGuard guard{true};
+    explicit State(bool hidden) : guard(hidden) {}
+    TerminalInputGuard guard;
 };
 PasswordInput::PasswordInput() = default;
 PasswordInput::~PasswordInput() = default;
 Password PasswordInput::read(const std::string& prompt) {
-    if (!state_) state_.reset(new State);
+    if (!state_ || !state_->guard.hidden()) state_.reset(new State(true));
     return read_input<Password>(prompt, true, state_->guard);
 }
 Password PasswordInput::twice(const std::string& first, const std::string& second) {
@@ -144,7 +157,10 @@ Password PasswordInput::twice(const std::string& first, const std::string& secon
     return value;
 }
 std::string PasswordInput::confirmation(const std::string& prompt) {
-    state_.reset();
-    TerminalInputGuard guard(false);
-    return read_input<std::string>(prompt, false, guard);
+    if (!state_) state_.reset(new State(false));
+    if (!state_->guard.restore()) throw std::runtime_error("cannot restore terminal input");
+    return read_input<std::string>(prompt, false, state_->guard);
+}
+void PasswordInput::discard_pending() const {
+    if (state_) state_->guard.discard_pending();
 }

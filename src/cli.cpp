@@ -276,6 +276,7 @@ int run_cli(int argc, char** argv) {
         std::cout.flush();
     }
     if (response.result == Result::DurabilityUncertain) {
+        input.discard_pending();
         std::cerr << "warning: " << response.message << std::endl; return 3;
     }
     if (!response.message.empty()) std::cout << response.message << std::endl;

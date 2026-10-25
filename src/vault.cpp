@@ -34,6 +34,23 @@ protected:
 private:
     SecretBytes& data_;
 };
+bool valid_utf8(const std::string& value) {
+    for (size_t i = 0; i < value.size();) {
+        const auto lead = static_cast<unsigned char>(value[i]);
+        if (lead < 0x80) { ++i; continue; }
+        const size_t length = lead >= 0xc2 && lead <= 0xdf ? 2 :
+            lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+        if (!length || length > value.size() - i) return false;
+        for (size_t j = 1; j < length; ++j)
+            if ((static_cast<unsigned char>(value[i + j]) & 0xc0) != 0x80) return false;
+        const auto second = static_cast<unsigned char>(value[i + 1]);
+        // Reject overlong encodings, surrogates and values above U+10FFFF.
+        if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
+            (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90)) return false;
+        i += length;
+    }
+    return true;
+}
 void validate(const Entry& e) {
     if (e.site.size() > 4096 || e.login.size() > 4096 || e.password.size() > 65536)
         throw std::runtime_error("vault field exceeds its size limit");
@@ -42,6 +59,8 @@ void validate(const Entry& e) {
             if (c < 32 || c == 127) throw std::runtime_error("site and login must not contain control characters");
     if (e.site.empty() || e.login.empty() || e.password.empty())
         throw std::runtime_error("site, login and password must not be empty");
+    for (const auto* field : {&e.site, &e.login, &e.password})
+        if (!valid_utf8(*field)) throw std::runtime_error("site, login and entry password must contain valid UTF-8");
 }
 }
 void Vault::add(const Entry& e) {

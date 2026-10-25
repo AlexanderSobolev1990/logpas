@@ -31,6 +31,48 @@ void roundtrips() {
         require(rejected, "corruption was not authenticated");
     }
 }
+void utf8_fields() {
+    const std::vector<std::string> invalid = {
+        "\x80", "\xff", "\xc0\xaf", "\xc1\xbf", "\xc2", "\xe2\x82", "\xf0\x9f\x92",
+        "\xe2\x28\xa1", "\xe0\x80\xaf", "\xed\xa0\x80", "\xed\xbf\xbf",
+        "\xf0\x80\x80\xaf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80"
+    };
+    for (const auto& value : invalid) {
+        for (unsigned field = 0; field < 3; ++field) {
+            Vault vault;
+            vault.add({"original", "user", "secret"});
+            Entry entry{"new-site", "user", "secret"};
+            (field == 0 ? entry.site : field == 1 ? entry.login : entry.password) = value;
+            bool rejected = false;
+            try { vault.add(entry); } catch (const std::exception&) { rejected = true; }
+            require(rejected, "invalid UTF-8 add was accepted");
+            if (field != 0) entry.site = "original";
+            rejected = false;
+            try { vault.update(entry); } catch (const std::exception&) { rejected = true; }
+            require(rejected, "invalid UTF-8 update was accepted");
+            const char* keys[] = {"site", "login", "password"};
+            std::string document = "{\"entries\":[{\"site\":\"a\",\"login\":\"u\",\"password\":\"p\"}]}";
+            const auto prefix = std::string("\"") + keys[field] + "\":\"";
+            const auto position = document.find(prefix) + prefix.size();
+            document.replace(position, 1, value);
+            auto json = bytes(document);
+            rejected = false;
+            try { vault.parse_json(json); } catch (const std::exception&) { rejected = true; }
+            require(rejected, "invalid UTF-8 import was accepted");
+            auto plain = vault.dump_json();
+            Vault again; again.parse_json(plain);
+            require(again.search_sites("") == std::vector<std::string>{"original"} &&
+                    again.find("original")->password == "secret", "rejected UTF-8 changed the vault");
+        }
+    }
+    for (const auto& value : std::vector<std::string>{"\xc2\x80", "\xdf\xbf", "\xe0\xa0\x80", "\xed\x9f\xbf",
+            "\xee\x80\x80", "\xef\xbf\xbf", "\xf0\x90\x80\x80", "\xf4\x8f\xbf\xbf", std::string("a\0b", 3)}) {
+        Vault vault; vault.add({"valid", "user", value});
+        auto plain = vault.dump_json();
+        Vault again; again.parse_json(plain);
+        require(again.find("valid")->password == value, "valid UTF-8 bytes changed in round-trip");
+    }
+}
 void parser_mutations() {
     const std::string seed = "{\"entries\":[{\"site\":\"a\",\"login\":\"u\",\"password\":\"synthetic\"}]}";
     std::mt19937 random(20261024);
@@ -56,7 +98,7 @@ void parser_mutations() {
 }
 int main() {
     if (sodium_init() < 0) return 1;
-    try { roundtrips(); parser_mutations(); }
+    try { roundtrips(); utf8_fields(); parser_mutations(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    std::cout << "Core round-trips, authentication and 2000 parser mutations passed\n";
+    std::cout << "Core round-trips, UTF-8 validation, authentication and 2000 parser mutations passed\n";
 }

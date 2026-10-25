@@ -17,10 +17,20 @@ import time
 import unittest
 import random
 import fcntl
+import errno
 
 APP = str(Path(sys.argv.pop(1)).resolve())
 FIXTURES = Path(__file__).parent / 'fixtures'
 MASTER = 'legacy-master'
+
+
+def process_identity(pid):
+    """Track one live Linux process, including its birth time; zombies exited."""
+    try:
+        fields = Path('/proc/{}/stat'.format(pid)).read_text().rsplit(')', 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return None if fields[0] == 'Z' else fields[19]
 
 
 class Terminal:
@@ -117,44 +127,78 @@ else:
         self.terminals = []
 
     def tearDown(self):
-        for terminal in self.terminals:
-            if terminal.process.poll() is None:
-                terminal.process.send_signal(signal.SIGTERM)
-                try:
-                    terminal.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    terminal.process.kill()
-                    terminal.process.wait(timeout=5)
-                os.close(terminal.master)
-                os.close(terminal.slave)
-        self.stop_agent()
-        reports = []
-        for pattern in ['asan.*', 'ubsan.*']:
-            for report in self.root.glob(pattern):
-                data = report.read_text(errors='replace')
-                if data:
-                    reports.append(data)
-        self.temp.cleanup()
-        self.assertFalse(reports, '\n'.join(reports))
+        try:
+            for terminal in self.terminals:
+                if terminal.process.poll() is None:
+                    terminal.process.send_signal(signal.SIGTERM)
+                    try:
+                        terminal.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        terminal.process.kill()
+                        terminal.process.wait(timeout=5)
+                    os.close(terminal.master)
+                    os.close(terminal.slave)
+        finally:
+            try:
+                self.stop_agent()
+            finally:
+                reports = []
+                for pattern in ['asan.*', 'ubsan.*']:
+                    for report in self.root.glob(pattern):
+                        data = report.read_text(errors='replace')
+                        if data:
+                            reports.append(data)
+                self.temp.cleanup()
+                self.assertFalse(reports, '\n'.join(reports))
 
     def stop_agent(self):
         # Identify only sockets in this test's private runtime directory.
-        processes = []
-        for path in self.runtime.glob('logpas/*.sock'):
+        processes = {}
+        identified, unreachable = set(), set()
+        paths = list(self.runtime.glob('logpas/*.sock')) + list(self.runtime.glob('logpas/*.ctl'))
+        for path in paths:
             try:
                 with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(0.5)
                     client.connect(str(path))
-                    processes.append(struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0])
-            except OSError:
-                pass
-        for pid in processes:
+                    pid = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ECONNREFUSED):
+                    unreachable.add(path.stem)
+                continue
+            identity = process_identity(pid)
+            identified.add(path.stem)
+            if identity is not None:
+                processes[pid] = identity
+        for pid, identity in processes.items():
             try:
-                os.kill(pid, signal.SIGTERM)
+                if process_identity(pid) == identity:
+                    os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-        end = time.monotonic() + 3
-        while list(self.runtime.glob('logpas/*.sock')) and time.monotonic() < end:
+
+        def remaining():
+            return [pid for pid, identity in processes.items() if process_identity(pid) == identity]
+
+        # A socket can disappear before C++/sanitizer exit handlers finish.
+        # Wait for the processes, not the paths, before reading their reports.
+        end = time.monotonic() + 10
+        while remaining() and time.monotonic() < end:
             time.sleep(0.02)
+        stuck = remaining()
+        if stuck:
+            for pid in stuck:
+                try:
+                    if process_identity(pid) == processes[pid]:
+                        os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            end = time.monotonic() + 2
+            while remaining() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.fail('session agent did not exit after SIGTERM; forced termination: ' + str(stuck))
+        self.assertFalse(unreachable - identified,
+                         'cannot confirm test agent termination: ' + str(sorted(unreachable - identified)))
 
     def terminal(self, args, **env):
         terminal = Terminal(args, dict(self.env, **env))

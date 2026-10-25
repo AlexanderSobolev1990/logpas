@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 #include <spawn.h>
+#include <algorithm>
 extern char** environ;
 
 namespace {
@@ -82,7 +83,8 @@ private:
 // A hung clipboard owner/helper must not block the agent's key expiration.
 // Secrets travel through stdin rather than shell text or process arguments.
 bool run_command(const std::vector<std::string>& args, bool writing,
-                 SecretView input, SecretBytes& output, bool finishing = false) {
+                 SecretView input, SecretBytes& output, bool finishing = false,
+                 BootClock::time_point budget = BootClock::time_point::max()) {
     int descriptors[2];
     if (pipe2(descriptors, O_CLOEXEC) != 0) return false;
     Descriptor reader(descriptors[0]), writer(descriptors[1]);
@@ -109,7 +111,7 @@ bool run_command(const std::vector<std::string>& args, bool writing,
     Descriptor& pipe = writing ? writer : reader;
     const int flags = fcntl(pipe.get(), F_GETFL);
     if (flags < 0 || fcntl(pipe.get(), F_SETFL, flags | O_NONBLOCK) != 0) return false;
-    const auto deadline = BootClock::now() + std::chrono::seconds(2);
+    const auto deadline = std::min(BootClock::now() + std::chrono::seconds(2), budget);
     size_t offset = 0;
     bool transferred = false, exited = false;
     int status = 0;
@@ -142,12 +144,22 @@ bool run_command(const std::vector<std::string>& args, bool writing,
     if (success) child.release(); // xclip/wl-copy may intentionally leave an owner process.
     return success;
 }
-bool write_selection(ClipboardBackend backend, bool primary, SecretView value, bool finishing = false) {
+bool write_selection(ClipboardBackend backend, bool primary, SecretView value, bool finishing = false,
+                     BootClock::time_point budget = BootClock::time_point::max()) {
     SecretBytes unused;
-    return run_command(command_for(backend, primary, true), true, value, unused, finishing);
+    return run_command(command_for(backend, primary, true), true, value, unused, finishing, budget);
 }
-bool read_selection(ClipboardBackend backend, bool primary, SecretBytes& value, bool finishing) {
-    return run_command(command_for(backend, primary, false), false, std::string(), value, finishing);
+bool read_selection(ClipboardBackend backend, bool primary, SecretBytes& value, bool finishing,
+                    BootClock::time_point budget = BootClock::time_point::max()) {
+    return run_command(command_for(backend, primary, false), false, std::string(), value, finishing, budget);
+}
+bool same_value(SecretView first, SecretView second) {
+    return first.size() == second.size() && sodium_memcmp(first.data(), second.data(), first.size()) == 0;
+}
+bool copy_selection(ClipboardBackend backend, bool primary, SecretView value) {
+    if (!write_selection(backend, primary, value)) return false;
+    SecretBytes observed;
+    return read_selection(backend, primary, observed, false) && same_value(observed, value);
 }
 }
 void ClipboardQueue::copy(SecretView value) {
@@ -160,10 +172,10 @@ void ClipboardQueue::copy(SecretView value) {
     // An unsuccessful helper may still have delivered the value. Retain its
     // cleanup job before attempting the write, together with earlier jobs.
     schedule(backend, false, value);
-    if (!write_selection(backend, false, value)) throw std::runtime_error("cannot confirm clipboard write (helper failed or timed out); cleanup remains scheduled");
+    if (!copy_selection(backend, false, value)) throw std::runtime_error("cannot confirm clipboard write (helper failed, timed out or value differs); cleanup remains scheduled");
     confirmed(backend, false);
     schedule(backend, true, value);
-    if (write_selection(backend, true, value)) confirmed(backend, true);
+    if (copy_selection(backend, true, value)) confirmed(backend, true);
 }
 void ClipboardQueue::schedule(ClipboardBackend backend, bool primary, SecretView value) {
     if (jobs_.size() >= 32) throw std::runtime_error("too many unconfirmed clipboard writes; retry after cleanup");
@@ -194,10 +206,18 @@ bool ClipboardQueue::expire(bool force) {
         SecretBytes current;
         bool complete = false;
         try {
-            const bool read = read_selection(it->backend, it->primary, current, force);
-            const bool matches = read && current.size() == it->value.size() &&
-                sodium_memcmp(current.data(), it->value.data(), current.size()) == 0;
-            complete = read && (!matches || write_selection(it->backend, it->primary, std::string(), force));
+            const bool read = read_selection(it->backend, it->primary, current, force, budget);
+            const bool matches = read && same_value(current, it->value);
+            complete = read && !matches;
+            if (matches && BootClock::now() < budget &&
+                write_selection(it->backend, it->primary, std::string(), force, budget)) {
+                SecretBytes observed;
+                // A helper's exit status does not confirm that its owner or
+                // compositor changed the value. Preserve the job on doubt.
+                complete = BootClock::now() < budget &&
+                    read_selection(it->backend, it->primary, observed, force, budget) &&
+                    !same_value(observed, it->value);
+            }
         } catch (const std::exception&) { /* Treat helper setup/allocation failures as retryable. */ }
         if (complete) { it = jobs_.erase(it); continue; }
         ok = false;
@@ -218,7 +238,7 @@ bool ClipboardQueue::expire(bool force) {
             if (!uncertain_[index]) continue;
             SecretBytes current;
             try {
-                if (read_selection(static_cast<ClipboardBackend>(index / 2), index % 2, current, force) && current.empty())
+                if (read_selection(static_cast<ClipboardBackend>(index / 2), index % 2, current, force, budget) && current.empty())
                     uncertain_[index] = false;
             } catch (const std::exception&) { /* Keep the failure visible. */ }
         }

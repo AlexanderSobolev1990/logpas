@@ -14,6 +14,7 @@ public:
     Password read(const std::string& prompt);
     Password twice(const std::string& first, const std::string& second);
     std::string confirmation(const std::string& prompt);
+    void discard_pending() const;
 private:
     struct State;
     std::unique_ptr<State> state_;

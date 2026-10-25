@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.7)
 
-project(logpas VERSION 1.3.2)
+project(logpas VERSION 1.3.3)
 
 include(GNUInstallDirs)
 

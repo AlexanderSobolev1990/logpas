@@ -23,12 +23,289 @@ import sys
 import termios
 import time
 import unittest
+from unittest import mock
 
 # The fixture consumes the executable argument and redirects only the test app.
 import regressions as base
 
 
 class Scenarios(base.Regressions):
+    def pending_terminal_input(self, terminal):
+        flags = fcntl.fcntl(terminal.slave, fcntl.F_GETFL)
+        try:
+            fcntl.fcntl(terminal.slave, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            try:
+                return os.read(terminal.slave, 4096)
+            except BlockingIOError:
+                return b''
+        finally:
+            fcntl.fcntl(terminal.slave, fcntl.F_SETFL, flags)
+
+    def assert_failed_form_drained(self, terminal, error, expected_code=1):
+        self.assertEqual(terminal.process.wait(timeout=15), expected_code)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        self.assertEqual(self.pending_terminal_input(terminal), b'')
+        code, output = terminal.finish()
+        self.assertEqual(code, expected_code, output)
+        self.assertIn(error, output)
+        self.assertNotIn('AUDIT-TRAILING-SECRET', output)
+
+    def test_invalid_utf8_cli_fields_preserve_vault_and_backup(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        backup = self.vault_dir / 'vault.enc.bak'
+        backup.write_bytes(original)
+        for command in ['--add', '--upd']:
+            for field in ['site', 'login', 'password']:
+                with self.subTest(command=command, field=field):
+                    site = 'new-site' if command == '--add' else 'legacy-site'
+                    login = 'user'
+                    password = b'valid-secret'
+                    if field == 'site':
+                        site = os.fsdecode(b'invalid-\xff-site')
+                    elif field == 'login':
+                        login = os.fsdecode(b'invalid-\xff-login')
+                    else:
+                        password = b'invalid-\xff-secret'
+                    terminal = self.terminal([command, site, login])
+                    terminal.expect('Entry password: ')
+                    terminal.send_bytes(password + b'\n')
+                    terminal.expect('Repeat entry password: ')
+                    terminal.send_bytes(password + b'\n')
+                    code, output = terminal.finish()
+                    self.assertEqual(code, 1, output)
+                    self.assertIn('valid UTF-8', output)
+                    self.assertEqual(self.vault.read_bytes(), original)
+                    self.assertEqual(backup.read_bytes(), original)
+                    self.assertIn('legacy-site', self.assert_ok(self.command(['--list'])))
+
+    def test_invalid_utf8_import_is_rejected_by_cli_and_agent(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        source = self.root / 'invalid-utf8.json'
+        # Some malformed scalar encodings pass PropertyTree's byte parser.
+        # Validation must reject them on the server as well as in the CLI.
+        for value in [b'\xc0\xaf', b'\xed\xa0\x80', b'\xf4\x90\x80\x80']:
+            document = b'{"entries":[{"site":"a","login":"u","password":"' + value + b'"}]}'
+            source.write_bytes(document)
+            result = self.command(['--enc', str(source)])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('valid UTF-8', result.stderr)
+            self.rpc(1)
+            response = self.rpc(7, ticket=self.last_auth_epoch, authenticated=True,
+                                fields=[b'', b'', base.MASTER.encode(), b'new-master', b'', document])
+            self.assertEqual(response[0], 2, response)
+            self.assertIn(b'valid UTF-8', response[3])
+            self.assertEqual(self.vault.read_bytes(), original)
+            self.assertFalse((self.vault_dir / 'vault.enc.bak').exists())
+
+    def test_master_password_bytes_remain_compatible(self):
+        self.vault.unlink()
+        password = b'audit-master-\xff'
+        terminal = self.terminal(['--init'])
+        terminal.expect('New master password: ')
+        terminal.send_bytes(password + b'\n')
+        terminal.expect('Repeat new master password: ')
+        terminal.send_bytes(password + b'\n')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.vault.read_bytes()[:7], b'LPASS01')
+        self.assert_ok(self.command(['--lock']))
+        terminal = self.terminal(['--list'])
+        terminal.expect('Master password: ')
+        terminal.send_bytes(password + b'\n')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+
+    def test_mismatched_master_discards_pasted_tail(self):
+        self.vault.unlink()
+        terminal = self.terminal(['--init'])
+        terminal.expect('New master password: ')
+        terminal.send_bytes(b'first\nsecond\nAUDIT-TRAILING-SECRET\n')
+        self.assert_failed_form_drained(terminal, 'password mismatch')
+        self.assertFalse(self.vault.exists())
+
+    def test_empty_master_discards_pasted_tail(self):
+        self.vault.unlink()
+        terminal = self.terminal(['--init'])
+        terminal.expect('New master password: ')
+        terminal.send_bytes(b'\n\nAUDIT-TRAILING-SECRET\n')
+        self.assert_failed_form_drained(terminal, 'password must not be empty')
+        self.assertFalse(self.vault.exists())
+
+    def test_mismatched_entry_discards_pasted_tail(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'mismatch', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send_bytes(b'first\nsecond\nAUDIT-TRAILING-SECRET\n')
+        self.assert_failed_form_drained(terminal, 'password mismatch')
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_server_error_discards_pasted_tail(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'legacy-site', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send_bytes(b'same\nsame\nAUDIT-TRAILING-SECRET\n')
+        self.assert_failed_form_drained(terminal, 'duplicate site')
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_cancelled_recovery_discards_pasted_tail(self):
+        original = self.vault.read_bytes()
+        (self.vault_dir / 'vault.enc.bak').write_bytes(original)
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        terminal.send_bytes(b'NO\nAUDIT-TRAILING-SECRET\n')
+        # Confirmation is visible; it must nevertheless discard remaining
+        # input when the surrounding form is cancelled.
+        self.assertEqual(terminal.process.wait(timeout=15), 1)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        self.assertEqual(self.pending_terminal_input(terminal), b'')
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertIn('recovery cancelled', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_uncertain_save_discards_pasted_tail(self):
+        original = self.vault.read_bytes()
+        terminal = self.auth(['--add', 'uncertain-form', 'user', '--no-cache'], LOGPAS_TEST_SYNC_ERROR='1')
+        terminal.expect('Entry password: ')
+        terminal.send_bytes(b'same\nsame\nAUDIT-TRAILING-SECRET\n')
+        self.assert_failed_form_drained(terminal, 'vault was replaced', expected_code=3)
+        self.assertNotEqual(self.vault.read_bytes(), original)
+        self.assertEqual((self.vault_dir / 'vault.enc.bak').read_bytes(), original)
+
+    def test_recovery_accepts_password_and_confirmation_in_one_paste(self):
+        original = self.vault.read_bytes()
+        (self.vault_dir / 'vault.enc.bak').write_bytes(original)
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send_bytes(base.MASTER.encode() + b'\nRESTORE\n')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertIn('Type RESTORE: ', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_successful_form_preserves_next_terminal_command(self):
+        self.unlock()
+        terminal = self.terminal(['--add', 'successful-form', 'user'])
+        terminal.expect('Entry password: ')
+        terminal.send_bytes(b'same\nsame\nAUDIT-NEXT-COMMAND\n')
+        self.assertEqual(terminal.process.wait(timeout=15), 0)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        self.assertEqual(self.pending_terminal_input(terminal), b'AUDIT-NEXT-COMMAND\n')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+
+    def test_cleanup_success_code_requires_observed_value_change(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        helper.write_text(original.replace('path.write_bytes(sys.stdin.buffer.read())',
+                                          'value = sys.stdin.buffer.read()\n    if value: path.write_bytes(value)'))
+        for _ in range(2):
+            result = self.command(['--lock'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('clipboard cleanup was not confirmed', result.stdout)
+            for selection in ['clipboard', 'primary']:
+                self.assertEqual((self.root / selection).read_bytes(), b'legacy-secret')
+        self.assertEqual(self.command(['--show', 'legacy-site']).returncode, 1)
+        helper.write_text(original)
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_bytes(), b'')
+
+    def test_copy_success_code_requires_matching_value(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        helper.write_text(original.replace('path.write_bytes(sys.stdin.buffer.read())', 'sys.stdin.buffer.read()'))
+        result = self.command(['--cl', 'legacy-site'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cannot confirm clipboard write', result.stderr)
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'legacy-secret')
+        helper.write_text(original)
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_bytes(), b'')
+
+    def test_cleanup_readback_failure_keeps_retry(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        script = original.replace("if '-o' in sys.argv:",
+            "fault = root / ('read-fault-' + selection)\nif '-o' in sys.argv:\n    if fault.exists():\n        fault.unlink()\n        sys.exit(1)")
+        script = script.replace('path.write_bytes(sys.stdin.buffer.read())',
+            'path.write_bytes(sys.stdin.buffer.read())\n    fault.touch()')
+        helper.write_text(script)
+        result = self.command(['--lock'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('clipboard cleanup was not confirmed', result.stdout)
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_bytes(), b'')
+        helper.write_text(original)
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+
+    def test_cleanup_preserves_replacement_observed_after_write(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original = helper.read_text()
+        helper.write_text(original.replace('path.write_bytes(sys.stdin.buffer.read())',
+                                          "path.write_bytes(sys.stdin.buffer.read() or b'user-replacement')"))
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+        for selection in ['clipboard', 'primary']:
+            self.assertEqual((self.root / selection).read_bytes(), b'user-replacement')
+
+    def test_fixture_waits_for_agent_and_late_shutdown_report(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        pid = self.agent_pid()
+        helper = self.root / 'fakebin/xclip'
+        # Emit a synthetic report after the former three-second wait. Only
+        # this known sentinel is removed; actual sanitizer reports remain.
+        report = self.root / 'asan.audit-late-shutdown'
+        helper.write_text('''#!/usr/bin/python3
+import os, sys, time
+from pathlib import Path
+root = Path(os.environ['LOGPAS_TEST_HOME'])
+counter = root / 'shutdown-read-count'
+count = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(count))
+time.sleep(1.65)
+if count >= 2:
+    (root / 'asan.audit-late-shutdown').write_text('synthetic late shutdown report')
+sys.exit(1)
+''')
+        try:
+            self.stop_agent()
+            self.assertIsNone(base.process_identity(pid))
+            self.assertEqual(report.read_text(), 'synthetic late shutdown report')
+        finally:
+            if report.exists():
+                report.unlink()
+
+    def test_fixture_rejects_unreachable_agent_endpoints(self):
+        directory = self.runtime / 'logpas'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        paths = [directory / 'unreachable.sock', directory / 'unreachable.ctl']
+        for path in paths:
+            path.touch(mode=0o600)
+        try:
+            with mock.patch.object(base.socket, 'socket') as factory:
+                factory.return_value.__enter__.return_value.connect.side_effect = socket.timeout('simulated busy endpoint')
+                with self.assertRaisesRegex(AssertionError, 'cannot confirm test agent termination'):
+                    self.stop_agent()
+        finally:
+            for path in paths:
+                path.unlink()
+
     def agent_pid(self):
         path = next(self.runtime.glob('logpas/*.sock'))
         with socket.socket(socket.AF_UNIX) as client:
