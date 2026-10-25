@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <atomic>
 #include <cstdio>
+#include <ctime>
+#include <sys/prctl.h>
 extern "C" char* __real_getenv(const char*);
 extern "C" int __real_rename(const char*, const char*);
 extern "C" int __real_open(const char*, int, ...);
@@ -16,6 +18,42 @@ extern "C" int __real_fsync(int);
 extern "C" ssize_t __real_write(int, const void*, size_t);
 extern "C" int __real_link(const char*, const char*);
 extern "C" int __real_close(int);
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __real_prctl(int, ...);
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* value) {
+    const int result = __real_clock_gettime(clock, value);
+    const char* path = __real_getenv("LOGPAS_TEST_CLOCK_FILE");
+    if (result != 0 || clock != CLOCK_BOOTTIME || !path) return result;
+    const int fd = __real_open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return result;
+    char bytes[32]{};
+    const ssize_t size = read(fd, bytes, sizeof(bytes) - 1);
+    __real_close(fd);
+    if (size > 0) {
+        const long offset = std::strtol(bytes, nullptr, 10);
+        if (offset > 0 && offset < 1000000000) value->tv_sec += offset;
+    }
+    return result;
+}
+extern "C" int __wrap_prctl(int option, ...) {
+    va_list args; va_start(args, option);
+    const auto a = va_arg(args, unsigned long), b = va_arg(args, unsigned long);
+    const auto c = va_arg(args, unsigned long), d = va_arg(args, unsigned long);
+    va_end(args);
+    if (option == PR_SET_DUMPABLE && __real_getenv("LOGPAS_TEST_PRIVACY_ERROR")) {
+        errno = EPERM; return -1;
+    }
+    const int result = __real_prctl(option, a, b, c, d);
+    const char* root = __real_getenv("LOGPAS_TEST_HOME");
+    if (option == PR_GET_DUMPABLE && root && __real_getenv("LOGPAS_TEST_PRIVACY_REPORT")) {
+        char path[4096], value[32];
+        std::snprintf(path, sizeof(path), "%s/privacy-%ld", root, static_cast<long>(getpid()));
+        const int size = std::snprintf(value, sizeof(value), "%d\n", result);
+        const int fd = __real_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) { __real_write(fd, value, size); __real_close(fd); }
+    }
+    return result;
+}
 static std::atomic<bool> replaced{false};
 static void pause_save(const char* phase) {
     const char* pause = __real_getenv("LOGPAS_TEST_PAUSE_AT");

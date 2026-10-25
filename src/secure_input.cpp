@@ -70,10 +70,13 @@ template<class Buffer> void erase_word(Buffer& value) {
     while (!value.empty() && space()) erase_last(value);
     while (!value.empty() && !space()) erase_last(value);
 }
-template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden) {
-    TerminalInputGuard guard(hidden);
+template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden, TerminalInputGuard& guard) {
     check_interruption();
     std::cout << prompt << std::flush;
+    if (!std::cout) {
+        guard.discard_pending();
+        throw std::runtime_error("cannot write stdout");
+    }
     Buffer value;
     bool overflow = false;
     try {
@@ -102,13 +105,14 @@ template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden)
             value.push_back(c);
             sodium_memzero(&c, sizeof(c));
         }
+        if (hidden) std::cout << std::endl;
+        if (!std::cout) throw std::runtime_error("cannot write stdout");
     } catch (...) {
         value.clear();
         guard.discard_pending();
         std::cout << std::endl;
         throw;
     }
-    if (hidden) std::cout << std::endl;
     return value;
 }
 }
@@ -123,5 +127,24 @@ void install_signal_handlers() {
 }
 int interruption_signal() { return interrupted.load(std::memory_order_relaxed); }
 void check_interruption() { if (interrupted.load(std::memory_order_relaxed)) throw std::runtime_error("interrupted"); }
-Password read_password(const std::string& prompt) { return read_input<Password>(prompt, true); }
-std::string read_confirmation(const std::string& prompt) { return read_input<std::string>(prompt, false); }
+struct PasswordInput::State {
+    TerminalInputGuard guard{true};
+};
+PasswordInput::PasswordInput() = default;
+PasswordInput::~PasswordInput() = default;
+Password PasswordInput::read(const std::string& prompt) {
+    if (!state_) state_.reset(new State);
+    return read_input<Password>(prompt, true, state_->guard);
+}
+Password PasswordInput::twice(const std::string& first, const std::string& second) {
+    Password value = read(first);
+    Password repeat = read(second);
+    if (value.empty()) throw std::runtime_error("password must not be empty");
+    if (!value.equals(repeat)) throw std::runtime_error("password mismatch");
+    return value;
+}
+std::string PasswordInput::confirmation(const std::string& prompt) {
+    state_.reset();
+    TerminalInputGuard guard(false);
+    return read_input<std::string>(prompt, false, guard);
+}

@@ -111,7 +111,8 @@ else:
         # in this fixture so a background-only error cannot pass unnoticed.
         self.env['ASAN_OPTIONS'] = self.env.get('ASAN_OPTIONS', '') + ':abort_on_error=1:log_path=' + str(self.root / 'asan')
         self.env['UBSAN_OPTIONS'] = self.env.get('UBSAN_OPTIONS', '') + ':halt_on_error=1:print_stacktrace=1:log_path=' + str(self.root / 'ubsan')
-        for name in ['WAYLAND_DISPLAY', 'LOGPAS_CACHE_SECONDS', 'LOGPAS_TEST_CRASH_AT', 'LOGPAS_TEST_READ_ERROR', 'LOGPAS_TEST_SYNC_ERROR']:
+        for name in ['WAYLAND_DISPLAY', 'LOGPAS_CACHE_SECONDS', 'LOGPAS_TEST_CRASH_AT', 'LOGPAS_TEST_READ_ERROR', 'LOGPAS_TEST_SYNC_ERROR',
+                     'LOGPAS_TEST_PRIVACY_ERROR', 'LOGPAS_TEST_PRIVACY_REPORT', 'LOGPAS_TEST_CLOCK_FILE', 'LOGPAS_TEST_PAUSE_AT', 'LOGPAS_TEST_SAVE_FAULT']:
             self.env.pop(name, None)
         self.terminals = []
 

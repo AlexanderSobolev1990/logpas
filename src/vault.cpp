@@ -72,6 +72,11 @@ std::vector<std::string> Vault::search_sites(const std::string& q) const {
 void Vault::parse_json(SecretBytes& json) {
     if (json.empty() || json.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid input JSON size");
     unsigned depth = 0;
+    // A nonempty valid vault with N records has 7*N+2 opening delimiters,
+    // commas and colons. Bound the tree's breadth before PropertyTree allocates
+    // nodes; a few MiB of empty objects must not consume hundreds of MiB.
+    size_t elements = 0;
+    constexpr size_t element_budget = 7 * MAX_ENTRIES + 2;
     bool quoted = false, escaped = false;
     for (size_t i = 0; i < json.size(); ++i) {
         const char c = json.data()[i];
@@ -80,11 +85,15 @@ void Vault::parse_json(SecretBytes& json) {
             else if (c == '\\') escaped = true;
             else if (c == '"') quoted = false;
         } else if (c == '"') quoted = true;
-        else if (c == '{' || c == '[') {
-            if (++depth > 16) throw std::runtime_error("JSON nesting exceeds 16 levels");
-        } else if (c == '}' || c == ']') {
-            if (!depth) throw std::runtime_error("unbalanced JSON nesting");
-            --depth;
+        else {
+            if ((c == '{' || c == '[' || c == ',' || c == ':') && ++elements > element_budget)
+                throw std::runtime_error("JSON structure exceeds the 10000 records budget");
+            if (c == '{' || c == '[') {
+                if (++depth > 16) throw std::runtime_error("JSON nesting exceeds 16 levels");
+            } else if (c == '}' || c == ']') {
+                if (!depth) throw std::runtime_error("unbalanced JSON nesting");
+                --depth;
+            }
         }
     }
     boost::property_tree::ptree root;

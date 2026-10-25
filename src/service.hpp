@@ -2,6 +2,7 @@
 #include "fs.hpp"
 #include "secure_memory.hpp"
 #include "clipboard.hpp"
+#include "clock.hpp"
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -45,7 +46,7 @@ public:
     void expire();
     bool idle();
 private:
-    using Clock = std::chrono::steady_clock;
+    using Clock = BootClock;
     void expire_locked();
     void invalidate_locked();
     Response run(Request& request, int client_fd);

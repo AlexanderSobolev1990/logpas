@@ -24,7 +24,7 @@
 #endif
 
 namespace {
-using Clock = std::chrono::steady_clock;
+using Clock = BootClock;
 using Fd = OwnedFd;
 constexpr std::uint32_t MAGIC = 0x4c505334;
 constexpr size_t MAX_JSON = 32 * 1024 * 1024;
@@ -73,6 +73,9 @@ sockaddr_un address_of(const std::string& path) {
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
     return address;
 }
+std::string control_path(const std::string& path) {
+    return path.substr(0, path.size() - 5) + ".ctl";
+}
 Fd connect_agent(const std::string& path) {
     struct stat st{};
     if (lstat(path.c_str(), &st) != 0) {
@@ -111,6 +114,8 @@ Fd start_agent(const std::string& path) {
     Fd connection = connect_agent(path);
     if (connection.get() >= 0) return connection;
     if (unlink(path.c_str()) != 0 && errno != ENOENT) throw std::runtime_error("cannot remove stale session socket");
+    if (unlink(control_path(path).c_str()) != 0 && errno != ENOENT)
+        throw std::runtime_error("cannot remove stale lock socket");
     int ready[2];
     if (pipe(ready) != 0) throw std::runtime_error("cannot create session startup pipe");
     Fd reader(ready[0]);
@@ -149,8 +154,14 @@ Fd start_agent(const std::string& path) {
     if (connection.get() < 0) throw std::runtime_error("session agent did not create its socket");
     return connection;
 }
-Fd connection(bool start) {
+Fd connection(bool start, bool control = false) {
     const auto path = socket_path();
+    if (control) {
+        Fd fd = connect_agent(control_path(path));
+        if (fd.get() < 0 && connect_agent(path).get() >= 0)
+            throw std::runtime_error("lock endpoint is unavailable; session locking was not confirmed");
+        return fd;
+    }
     Fd fd = connect_agent(path);
     return fd.get() < 0 && start ? start_agent(path) : std::move(fd);
 }
@@ -180,12 +191,14 @@ void send_request(int fd, const Request& request) {
     put_field(stream, request.entry_password.data(), request.entry_password.size());
     put_field(stream, request.json.data(), request.json.size());
 }
-Request receive_request(int fd) {
+Request receive_request(int fd, bool lock_only = false) {
     SocketStream stream(fd, 2);
     if (stream.get32() != MAGIC) throw std::runtime_error("unsupported session protocol");
     const auto command = stream.get32();
     if (command < static_cast<unsigned>(Command::Info) || command > static_cast<unsigned>(Command::Export))
         throw std::runtime_error("unknown session command");
+    if (lock_only && command != static_cast<unsigned>(Command::Lock))
+        throw std::runtime_error("control socket only accepts lock requests");
     Request request; request.command = static_cast<Command>(command);
     request.timeout = stream.get32();
     const auto flags = stream.get32();
@@ -236,7 +249,7 @@ struct BackgroundThreads {
 };
 }
 Response session_request(Request& request, bool start) {
-    Fd fd = connection(start);
+    Fd fd = connection(start, request.command == Command::Lock);
     if (fd.get() < 0) return Response{};
     try {
         send_request(fd.get(), request);
@@ -263,14 +276,34 @@ int run_session_agent(int ready_fd) {
     closedir(inherited);
     Fd ready(ready_fd);
     const auto path = socket_path();
+    const auto control = control_path(path);
     const auto address = address_of(path);
     Fd listener(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (listener.get() < 0 || bind(listener.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) return EXIT_FAILURE;
-    struct Cleanup { std::string path; ~Cleanup() { unlink(path.c_str()); } } cleanup{path};
+    struct Cleanup {
+        std::string path, control;
+        ~Cleanup() { unlink(path.c_str()); unlink(control.c_str()); }
+    } cleanup{path, control};
     if (chmod(path.c_str(), 0600) != 0 || listen(listener.get(), 16) != 0) return EXIT_FAILURE;
+    Fd control_listener(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    const auto control_address = address_of(control);
+    if (control_listener.get() < 0 ||
+        bind(control_listener.get(), reinterpret_cast<const sockaddr*>(&control_address), sizeof(control_address)) != 0 ||
+        chmod(control.c_str(), 0600) != 0 || listen(control_listener.get(), 16) != 0) return EXIT_FAILURE;
     ClipboardQueue clipboard;
     std::mutex clipboard_mutex;
     VaultService service(clipboard, clipboard_mutex);
+    auto execute = [&](Request& request, int fd) {
+        auto response = service.execute(request, fd);
+        if (request.command == Command::Lock) {
+            std::lock_guard<std::mutex> lock(clipboard_mutex);
+            if (!clipboard.expire(true)) response.message = clipboard.pending() ?
+                "vault locked; clipboard cleanup was not confirmed and will be retried" :
+                "vault locked; clipboard cleanup is unconfirmed, clear it manually";
+            else response.message = "vault locked";
+        }
+        return response;
+    };
     std::atomic<bool> stopping{false};
     BackgroundThreads timers{stopping, {}, {}};
     timers.expiry = std::thread([&] {
@@ -302,10 +335,28 @@ int run_session_agent(int ready_fd) {
                 clipboard_idle = lock.owns_lock() && clipboard.empty();
             }
             if (workers.empty() && clipboard_idle && service.idle() && Clock::now() - last_activity >= std::chrono::seconds(2)) break;
-            pollfd event{listener.get(), POLLIN, 0};
-            const int result = poll(&event, 1, 100);
+            pollfd events[] = {{listener.get(), POLLIN, 0}, {control_listener.get(), POLLIN, 0}};
+            const int result = poll(events, 2, 100);
             if (result < 0) { if (errno == EINTR) continue; throw std::runtime_error("session accept poll failed"); }
             if (!result) continue;
+            // Lock requests never need a slot in the ordinary worker pool.
+            // Read only a bounded control frame on this priority endpoint.
+            if (events[1].revents & POLLIN) {
+                Fd client(accept4(control_listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+                if (client.get() < 0) continue;
+                try {
+                    check_peer(client.get());
+                    auto request = receive_request(client.get(), true);
+                    auto response = execute(request, client.get());
+                    send_response(client.get(), response);
+                } catch (const std::exception& error) {
+                    Response response; response.result = Result::Error; response.message = error.what();
+                    try { send_response(client.get(), response); } catch (...) {}
+                }
+                last_activity = Clock::now();
+                continue;
+            }
+            if (!(events[0].revents & POLLIN)) continue;
             Fd client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
             if (client.get() < 0) continue;
             check_peer(client.get());
@@ -319,14 +370,7 @@ int run_session_agent(int ready_fd) {
             worker->thread = std::thread([&, worker, connection = std::move(client)]() mutable {
                 try {
                     auto request = receive_request(connection.get());
-                    auto response = service.execute(request, connection.get());
-                    if (request.command == Command::Lock) {
-                        std::lock_guard<std::mutex> lock(clipboard_mutex);
-                        if (!clipboard.expire(true)) response.message = clipboard.empty() ?
-                            "vault locked; clipboard cleanup failed, clear it manually" :
-                            "vault locked; clipboard cleanup was not confirmed and will be retried";
-                        else response.message = "vault locked";
-                    }
+                    auto response = execute(request, connection.get());
                     send_response(connection.get(), response);
                 } catch (const std::exception& error) {
                     Response response; response.result = Result::Error; response.message = error.what();
@@ -338,6 +382,7 @@ int run_session_agent(int ready_fd) {
     } catch (...) { stopping = true; }
     stopping = true;
     listener.reset();
+    control_listener.reset();
     for (auto& worker : workers) if (worker->thread.joinable()) worker->thread.join();
     timers.join();
     service.lock();

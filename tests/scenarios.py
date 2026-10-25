@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import random
+import resource
 import shutil
 import signal
 import socket
@@ -28,6 +29,244 @@ import regressions as base
 
 
 class Scenarios(base.Regressions):
+    def agent_pid(self):
+        path = next(self.runtime.glob('logpas/*.sock'))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(path))
+            return struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
+    def setup_clock(self):
+        self.env['LOGPAS_TEST_CLOCK_FILE'] = str(self.root / 'clock-offset')
+        self.advance_clock(0)
+
+    def advance_clock(self, seconds):
+        temporary = self.root / 'clock-offset.tmp'
+        temporary.write_text(str(seconds))
+        temporary.replace(self.root / 'clock-offset')
+
+    def test_cli_and_agent_disable_process_memory_dumps(self):
+        self.env['LOGPAS_TEST_PRIVACY_REPORT'] = '1'
+        terminal = self.auth(['--list'])
+        cli_pid = terminal.process.pid
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        agent_pid = self.agent_pid()
+        self.assertNotEqual(cli_pid, agent_pid)
+        for pid in [cli_pid, agent_pid]:
+            self.assertEqual((self.root / ('privacy-' + str(pid))).read_text().strip(), '0')
+
+    def test_privacy_failure_prevents_storage_and_secret_input(self):
+        shutil.rmtree(self.vault_dir)
+        result = self.command(['--init'], LOGPAS_TEST_PRIVACY_ERROR='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cannot disable process memory dumps', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertFalse(self.vault_dir.exists())
+
+    def test_suspend_time_expires_the_key_and_clipboard(self):
+        self.setup_clock()
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'legacy-secret')
+        self.advance_clock(121)
+        result = self.command(['--show', 'legacy-site'])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('stdin is not a terminal', result.stderr)
+        end = time.monotonic() + 5
+        while (self.root / 'clipboard').read_bytes() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'')
+
+    def test_suspend_time_revokes_recovery_confirmation(self):
+        self.setup_clock()
+        (self.vault_dir / 'vault.enc.bak').write_bytes(self.vault.read_bytes())
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--recover'])
+        terminal.expect('Backup master password: ')
+        terminal.send(base.MASTER)
+        terminal.expect('Type RESTORE: ')
+        self.advance_clock(31)
+        terminal.send('RESTORE')
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertIn('authorization expired or was locked', output)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_lock_has_capacity_when_all_regular_workers_are_busy(self):
+        self.unlock()
+        path = next(self.runtime.glob('logpas/*.sock'))
+        clients = []
+        try:
+            for _ in range(8):
+                client = socket.socket(socket.AF_UNIX)
+                client.connect(str(path))
+                client.sendall(b'\x34')
+                clients.append(client)
+            time.sleep(0.2)
+            self.assert_ok(self.command(['--lock']))
+        finally:
+            for client in clients:
+                client.close()
+        time.sleep(0.2)
+        result = self.command(['--show', 'legacy-site'])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('stdin is not a terminal', result.stderr)
+
+    def test_control_endpoint_rejects_non_lock_commands(self):
+        self.unlock()
+        path = next(self.runtime.glob('logpas/*.ctl'))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for command in [1, 9, 12, 17, 18]:
+            with self.subTest(command=command), socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(4)
+                client.connect(str(path))
+                client.sendall(struct.pack('<II', 0x4c505334, command))
+                response = b''
+                while True:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    response += chunk
+                self.assertEqual(struct.unpack('<II', response[:8]), (0x4c505334, 2))
+                self.assertNotIn(b'legacy-secret', response)
+        self.assert_ok(self.command(['--show', 'legacy-site']))
+
+    def test_missing_control_endpoint_does_not_claim_to_lock_a_live_agent(self):
+        self.unlock()
+        next(self.runtime.glob('logpas/*.ctl')).unlink()
+        result = self.command(['--lock'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('locking was not confirmed', result.stderr)
+        self.assertEqual(result.stdout, '')
+
+    def test_failed_clipboard_cleanup_remains_visible_after_retry_budget(self):
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original_helper = helper.read_text()
+        helper.write_text('#!/usr/bin/python3\nimport sys\nsys.exit(1)\n')
+        for _ in range(9):
+            result = self.command(['--lock'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('clipboard cleanup', result.stdout)
+        self.assertIn('clear it manually', result.stdout)
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'legacy-secret')
+        helper.write_text(original_helper)
+        for selection in ['clipboard', 'primary']:
+            (self.root / selection).write_bytes(b'')
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+
+    def test_expired_cleanup_keeps_only_status_until_resolution(self):
+        self.setup_clock()
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        helper = self.root / 'fakebin/xclip'
+        original_helper = helper.read_text()
+        helper.write_text('#!/usr/bin/python3\nimport sys\nsys.exit(1)\n')
+        self.advance_clock(181)
+        result = self.command(['--lock'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('clear it manually', result.stdout)
+        # Even beyond the idle lifetime, the non-secret failure status must
+        # not disappear along with an otherwise idle agent.
+        self.advance_clock(3600)
+        time.sleep(0.3)
+        self.assertIn('clear it manually', self.assert_ok(self.command(['--lock'])))
+        helper.write_text(original_helper)
+        # A confirmed new copy replaces the unknown value; its own normal
+        # cleanup can now resolve the warning without deleting user content.
+        terminal = self.auth(['--cl', 'legacy-site'])
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'')
+
+    def test_json_breadth_is_rejected_before_tree_allocation(self):
+        source = self.root / 'wide.json'
+        source.write_text('{"entries":[' + ','.join(['{}'] * 2000000) + ']}')
+        original = self.vault.read_bytes()
+        def limit_memory():
+            # ASan reserves a large virtual shadow mapping. The same input
+            # and rejection are tested there without an address-space cap.
+            if b'__asan_init' not in Path(base.APP).read_bytes():
+                ceiling = 384 * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+        result = subprocess.run([base.APP, '--enc', str(source)], env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, preexec_fn=limit_memory, timeout=15)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b'10000 records budget', result.stderr)
+        self.assertNotIn(b'bad_alloc', result.stderr)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_json_punctuation_inside_password_does_not_consume_structure_budget(self):
+        password = '{}[],:"\\' * 8000
+        self.import_entries([{'site': 'punctuation', 'login': 'user', 'password': password}])
+        self.assert_ok(self.command(['--cp', 'punctuation']))
+        self.assertEqual((self.root / 'clipboard').read_bytes(), password.encode())
+
+    def test_new_import_refreshes_presence_before_requesting_current_master(self):
+        self.vault.unlink()
+        source = self.root / 'source.json'
+        source.write_text('{"entries":[]}')
+        terminal = self.terminal(['--enc', str(source)])
+        terminal.expect('New master password: ')
+        terminal.send('import-master')
+        terminal.expect('Repeat new master password: ')
+        initializer = self.terminal(['--init'])
+        initializer.expect('New master password: ')
+        initializer.send('other-master')
+        initializer.expect('Repeat new master password: ')
+        initializer.send('other-master')
+        self.assertEqual(initializer.finish()[0], 0)
+        snapshot = self.vault.read_bytes()
+        terminal.send('import-master')
+        terminal.expect('Current master password: ')
+        self.assertEqual(self.vault.read_bytes(), snapshot)
+        terminal.send('other-master')
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count('New master password:'), 1)
+        self.assert_ok(self.command(['--lock']))
+        code, output = self.auth(['--list'], 'import-master').finish()
+        self.assertEqual(code, 0, output)
+
+    def test_retry_budget_does_not_prompt_for_an_unused_master_password(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        terminal = self.terminal(['--add', 'retry-budget', 'user'])
+        terminal.expect('Entry password: ')
+        self.assert_ok(self.command(['--lock']))
+        terminal.send('secret')
+        terminal.expect('Repeat entry password: ')
+        terminal.send('secret')
+        for _ in range(2):
+            terminal.expect('Master password (session locked or expired): ')
+            self.assert_ok(self.command(['--lock']))
+            terminal.send(base.MASTER)
+        code, output = terminal.finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('Master password (session locked or expired):'), 2)
+        self.assertEqual(self.vault.read_bytes(), original)
+
+    def test_failed_prompt_output_exits_before_waiting_for_a_password(self):
+        master, slave = base.pty.openpty()
+        attributes = termios.tcgetattr(slave)
+        process = None
+        try:
+            with open('/dev/full', 'wb') as output:
+                process = subprocess.Popen([base.APP, '--show', 'legacy-site'], env=self.env,
+                                           stdin=slave, stdout=output, stderr=subprocess.PIPE)
+                _, error = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 1, error)
+            self.assertIn(b'cannot write stdout', error)
+            self.assertEqual(termios.tcgetattr(slave), attributes)
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.communicate(timeout=5)
+            os.close(master)
+            os.close(slave)
+
     def assert_fresh_form_revoked(self, args, prompt, value, repeat=None, import_form=False):
         original = self.vault.read_bytes()
         if import_form:
@@ -42,7 +281,7 @@ class Scenarios(base.Regressions):
         if repeat:
             terminal.expect(repeat)
             terminal.send(value)
-        terminal.expect('Master password (session locked or expired): ')
+        terminal.expect('Current master password: ' if import_form else 'Master password (session locked or expired): ')
         self.assertEqual(self.vault.read_bytes(), original)
         terminal.send_bytes(b'\x04')
         code, output = terminal.finish()
@@ -859,6 +1098,21 @@ else:
             self.assertEqual(code, 0, output)
             self.assertNotIn('qqqqqq', output)
             self.assertEqual(self.assert_ok(self.command(['--show', 'paired-paste-' + str(index)])), 'user\n' + password + '\n')
+
+    def test_pasting_master_and_entry_fields_keeps_echo_disabled(self):
+        terminal = self.terminal(['--add', 'whole-form-paste', 'user', '--no-cache'])
+        terminal.expect('Master password: ')
+        password = 'whole-form-secret-' + 'q' * 4078
+        terminal.send_bytes((base.MASTER + '\n' + password + '\n' + password + '\n').encode())
+        self.assertEqual(terminal.process.wait(timeout=15), 0)
+        self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+        code, output = terminal.finish()
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(base.MASTER, output)
+        self.assertNotIn('qqqqqq', output)
+        code, output = self.auth(['--show', 'whole-form-paste']).finish()
+        self.assertEqual(code, 0, output)
+        self.assertIn(password, output)
 
     def test_oversized_entry_input_fails_and_restores_echo(self):
         self.unlock()

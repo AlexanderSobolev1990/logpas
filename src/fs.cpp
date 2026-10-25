@@ -104,13 +104,13 @@ VaultLock::VaultLock(bool exclusive, int client_fd) {
         fd_ = -1;
         throw std::runtime_error("cannot open vault lock");
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = BootClock::now() + std::chrono::seconds(5);
     try {
         for (;;) {
             check_client_connected(client_fd);
             if (flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
             if ((errno != EWOULDBLOCK && errno != EINTR) || interruption_signal() ||
-                std::chrono::steady_clock::now() >= deadline)
+                BootClock::now() >= deadline)
                 throw std::runtime_error("vault is busy or lock acquisition was interrupted");
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }

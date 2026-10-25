@@ -109,12 +109,12 @@ bool run_command(const std::vector<std::string>& args, bool writing,
     Descriptor& pipe = writing ? writer : reader;
     const int flags = fcntl(pipe.get(), F_GETFL);
     if (flags < 0 || fcntl(pipe.get(), F_SETFL, flags | O_NONBLOCK) != 0) return false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = BootClock::now() + std::chrono::seconds(2);
     size_t offset = 0;
     bool transferred = false, exited = false;
     int status = 0;
     while (!exited || !transferred) {
-        if ((!finishing && interruption_signal()) || std::chrono::steady_clock::now() >= deadline) return false;
+        if ((!finishing && interruption_signal()) || BootClock::now() >= deadline) return false;
         if (!exited) exited = child.finished(status);
         if (writing && offset == input.size()) { pipe.reset(); transferred = true; }
         if (transferred) { if (!exited) poll(nullptr, 0, 10); continue; }
@@ -170,6 +170,7 @@ void ClipboardQueue::schedule(ClipboardBackend backend, bool primary, SecretView
     jobs_.emplace_back(backend, primary, value);
 }
 void ClipboardQueue::confirmed(ClipboardBackend backend, bool primary) {
+    uncertain_[selection(backend, primary)] = false;
     // The last job was confirmed; only then supersede previous candidates.
     for (size_t i = 0; i + 1 < jobs_.size();) {
         if (jobs_[i].backend == backend && jobs_[i].primary == primary) jobs_.erase(jobs_.begin() + i);
@@ -177,15 +178,18 @@ void ClipboardQueue::confirmed(ClipboardBackend backend, bool primary) {
     }
 }
 bool ClipboardQueue::expire(bool force) {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = BootClock::now();
     bool ok = true;
     for (auto it = jobs_.begin(); it != jobs_.end();) {
-        if (now >= it->hard_deadline) { it = jobs_.erase(it); ok = false; }
+        if (now >= it->hard_deadline) {
+            uncertain_[selection(it->backend, it->primary)] = true;
+            it = jobs_.erase(it);
+        }
         else { if (force) it->deadline = now; ++it; }
     }
     const auto budget = now + std::chrono::seconds(4);
     for (auto it = jobs_.begin(); it != jobs_.end();) {
-        if (std::chrono::steady_clock::now() >= budget) return false;
+        if (BootClock::now() >= budget) return false;
         if (!force && now < it->deadline) { ++it; continue; }
         SecretBytes current;
         bool complete = false;
@@ -197,10 +201,27 @@ bool ClipboardQueue::expire(bool force) {
         } catch (const std::exception&) { /* Treat helper setup/allocation failures as retryable. */ }
         if (complete) { it = jobs_.erase(it); continue; }
         ok = false;
-        if (++it->attempts >= 8) { it = jobs_.erase(it); continue; }
+        if (++it->attempts >= 8) {
+            uncertain_[selection(it->backend, it->primary)] = true;
+            it = jobs_.erase(it); continue;
+        }
         const unsigned delay = 1u << (it->attempts > 5 ? 5 : it->attempts - 1);
-        it->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(delay);
+        it->deadline = BootClock::now() + std::chrono::seconds(delay);
         ++it;
     }
-    return ok;
+    if (uncertain() && (force || now >= status_deadline_)) {
+        status_deadline_ = now + std::chrono::seconds(30);
+        for (size_t checked = 0; checked < uncertain_.size(); ++checked) {
+            if (BootClock::now() >= budget) break;
+            const size_t index = status_cursor_;
+            status_cursor_ = (status_cursor_ + 1) % uncertain_.size();
+            if (!uncertain_[index]) continue;
+            SecretBytes current;
+            try {
+                if (read_selection(static_cast<ClipboardBackend>(index / 2), index % 2, current, force) && current.empty())
+                    uncertain_[index] = false;
+            } catch (const std::exception&) { /* Keep the failure visible. */ }
+        }
+    }
+    return ok && !uncertain();
 }

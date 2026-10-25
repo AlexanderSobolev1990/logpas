@@ -21,13 +21,6 @@ int finish_output() {
     if (!std::cout) throw std::runtime_error("cannot write stdout");
     return EXIT_SUCCESS;
 }
-Password read_secret_twice(const std::string& first, const std::string& second) {
-    Password value = read_password(first);
-    Password repeat = read_password(second);
-    if (value.empty()) throw std::runtime_error("password must not be empty");
-    if (!value.equals(repeat)) throw std::runtime_error("password mismatch");
-    return value;
-}
 unsigned parse_timeout(const std::string& text) {
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
         throw std::runtime_error("cache timeout must be between 0 and 3600 seconds");
@@ -207,17 +200,18 @@ int run_cli(int argc, char** argv) {
     }
     Request query;
     auto info = session_request(query); check_response(info);
+    PasswordInput input;
     request.ticket = request.command == Command::Init || requires_fresh_password(request.command) ||
         !request.timeout || !info.ticket ? info.auth_epoch : info.ticket;
     if (request.command == Command::Init) {
         if (info.flags & 1) throw std::runtime_error("vault already exists");
         if (info.flags & 2) throw std::runtime_error("backup exists; use --recover");
-        request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
+        request.new_password = input.twice("New master password: ", "Repeat new master password: ");
     } else if (request.command == Command::ValidateBackup) {
         if (!(info.flags & 2)) throw std::runtime_error("backup not found");
-        request.password = read_password("Backup master password: "); request.authenticated = true;
+        request.password = input.read("Backup master password: "); request.authenticated = true;
         auto validation = session_request(request); check_response(validation);
-        if (read_confirmation("Replace vault.enc with the validated backup? Type RESTORE: ") != "RESTORE")
+        if (input.confirmation("Replace vault.enc with the validated backup? Type RESTORE: ") != "RESTORE")
             throw std::runtime_error("recovery cancelled");
         request.command = Command::Recover; request.ticket = validation.ticket; request.authenticated = false;
     } else {
@@ -229,29 +223,39 @@ int run_cli(int argc, char** argv) {
             throw std::runtime_error("vault not found; create it with --init or import with --enc");
         }
         if ((info.flags & 1) && (requires_fresh_password(request.command) || !request.timeout || !info.ticket)) {
-            request.password = read_password(request.command == Command::Import ? "Current master password: " : "Master password: ");
+            request.password = input.read(request.command == Command::Import ? "Current master password: " : "Master password: ");
             request.authenticated = true;
         }
         if (request.command == Command::Delete) {
             std::cout << "WARNING: record will be permanently DELETED!" << std::endl;
-            Password repeat = read_password("Repeat master password: ");
+            Password repeat = input.read("Repeat master password: ");
             if (!request.password.equals(repeat)) throw std::runtime_error("master password mismatch");
         }
         if (request.command == Command::Add || request.command == Command::Update)
-            request.entry_password = read_secret_twice("Entry password: ", "Repeat entry password: ");
+            request.entry_password = input.twice("Entry password: ", "Repeat entry password: ");
         if (request.command == Command::ChangePassword || request.command == Command::Import)
-            request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
+            request.new_password = input.twice("New master password: ", "Repeat new master password: ");
     }
     Response response;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         response = session_request(request);
         if (response.result != Result::NeedAuth) break;
         if (request.command == Command::Recover) throw std::runtime_error("backup authorization expired or was locked; restart --recover");
-        request.ticket = response.auth_epoch;
+        if (attempt == 2) break; // Never ask for a password that will not be sent.
+        info = session_request(query); check_response(info);
+        request.ticket = info.auth_epoch;
+        if (request.command == Command::Init) {
+            if (info.flags & 1) throw std::runtime_error("vault already exists");
+            if (info.flags & 2) throw std::runtime_error("backup exists; use --recover");
+        }
+        if (request.command == Command::Import && !(info.flags & 1) && (info.flags & 2))
+            throw std::runtime_error("backup exists; use --recover before importing");
         if (request.command == Command::Init || (request.command == Command::Import && !(info.flags & 1))) {
-            request.new_password = read_secret_twice("New master password: ", "Repeat new master password: ");
+            request.password.clear(); request.authenticated = false;
+            request.new_password = input.twice("New master password: ", "Repeat new master password: ");
         } else {
-            request.password = read_password("Master password (session locked or expired): ");
+            request.password = input.read(request.command == Command::Import ? "Current master password: " :
+                                             "Master password (session locked or expired): ");
             request.authenticated = true;
         }
     }

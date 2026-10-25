@@ -1,5 +1,6 @@
 #pragma once
 #include "secure_input.hpp"
+#include "clock.hpp"
 #include <unistd.h>
 #include <sys/socket.h>
 #include <poll.h>
@@ -60,7 +61,7 @@ public:
     void put64(std::uint64_t value) { put32(static_cast<std::uint32_t>(value)); put32(static_cast<std::uint32_t>(value >> 32)); }
     std::uint64_t get64() { const auto low = get32(); return low | (static_cast<std::uint64_t>(get32()) << 32); }
 private:
-    using Clock = std::chrono::steady_clock;
+    using Clock = BootClock;
     void transfer(void* data, size_t size, bool sending) {
         auto* ptr = static_cast<unsigned char*>(data);
         while (size) {

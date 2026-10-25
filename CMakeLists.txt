@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.7)
 
-project(logpas VERSION 1.3.1)
+project(logpas VERSION 1.3.2)
 
 include(GNUInstallDirs)
 
@@ -31,6 +31,7 @@ set(LOGPAS_SOURCES
     src/main.cpp
     src/cli.hpp
     src/cli.cpp
+    src/clock.hpp
     src/clipboard.hpp
     src/clipboard.cpp
     src/crypto.hpp
@@ -112,7 +113,7 @@ if(BUILD_TESTING)
         target_link_libraries(logpas_test PRIVATE Threads::Threads ${LOGPAS_OPENSSL_CRYPTO}
             ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB})
         set_property(TARGET logpas_test APPEND_STRING PROPERTY LINK_FLAGS
-            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync -Wl,--wrap=write -Wl,--wrap=link -Wl,--wrap=close")
+            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync -Wl,--wrap=write -Wl,--wrap=link -Wl,--wrap=close -Wl,--wrap=clock_gettime -Wl,--wrap=prctl")
         add_test(NAME logpas_regressions
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test> --quick)
         add_test(NAME logpas_clipboard_timer
