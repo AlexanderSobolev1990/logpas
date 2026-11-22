@@ -15,9 +15,21 @@ public:
     template<class U> struct rebind { using other = WipingAllocator<U>; };
     WipingAllocator() noexcept = default;
     template<class U> WipingAllocator(const WipingAllocator<U>&) noexcept {}
+    T* allocate(size_t count) {
+        if (count > std::allocator<T>().max_size()) throw std::bad_alloc();
+        const size_t bytes = count * sizeof(T);
+        auto* ptr = static_cast<T*>(sodium_malloc(bytes));
+        if (!ptr) throw std::bad_alloc();
+        if (sodium_mlock(ptr, bytes) != 0) {
+            sodium_free(ptr);
+            throw std::runtime_error("cannot lock secret memory (requested " + std::to_string(bytes) +
+                " bytes); raise RLIMIT_MEMLOCK (memlock limit)");
+        }
+        return ptr;
+    }
     void deallocate(T* ptr, size_t count) {
         if (ptr) sodium_memzero(ptr, count * sizeof(T));
-        std::allocator<T>::deallocate(ptr, count);
+        sodium_free(ptr);
     }
 };
 
@@ -40,6 +52,9 @@ public:
     }
     void append(const char* data, size_t size) { value_.insert(value_.end(), data, data + size); }
     void append(const std::string& value) { append(value.data(), value.size()); }
+    void append(const SecretBytes& value) { append(value.data(), value.size()); }
+    void reserve(size_t size) { value_.reserve(size); }
+    SecretBytes clone() const { SecretBytes copy; copy.append(*this); return copy; }
     void push_back(char c) { value_.push_back(c); }
     void clear() { if (!value_.empty()) sodium_memzero(value_.data(), value_.size()); value_.clear(); }
 private:
@@ -85,6 +100,8 @@ private:
 };
 
 struct SecretView {
+    SecretView(const char* value) : ptr(value), length(std::strlen(value)) {}
+    SecretView(const char* data, size_t size) : ptr(data), length(size) {}
     SecretView(const std::string& value) : ptr(value.data()), length(value.size()) {}
     SecretView(const SecretBytes& value) : ptr(value.data()), length(value.size()) {}
     SecretView(const Password& value) : ptr(value.data()), length(value.size()) {}
@@ -93,6 +110,12 @@ struct SecretView {
     const char* ptr;
     size_t length;
 };
+
+inline bool operator==(SecretView first, SecretView second) {
+    return first.size() == second.size() && sodium_memcmp(first.data(), second.data(), first.size()) == 0;
+}
+inline bool operator==(const SecretBytes& first, SecretView second) { return SecretView(first) == second; }
+inline bool operator!=(const SecretBytes& first, SecretView second) { return !(first == second); }
 
 // A key never lives in a resizable std::vector. Refuse to cache it if the
 // operating system cannot lock its guarded allocation in RAM.

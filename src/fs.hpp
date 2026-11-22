@@ -11,7 +11,7 @@ struct VaultData {
 std::string storage_dir();
 void ensure_storage();
 bool vault_exists(bool backup = false);
-VaultStamp current_vault_stamp();
+VaultStamp current_vault_stamp(bool backup = false);
 std::vector<unsigned char> make_salt();
 void remove_legacy_key_cache();
 
@@ -34,7 +34,8 @@ public:
     explicit VaultTransaction(bool exclusive, bool backup = false, int client_fd = -1);
     bool exists() const { return exists_; }
     const VaultData& data() const { return data_; }
-    SaveResult save(VaultData& data, bool keep_backup = true);
+    SaveResult save(VaultData& data, bool keep_backup = true, const VaultData* replacement_backup = nullptr);
+    SaveResult purge_backup();
 private:
     VaultLock lock_;
     int client_fd_;

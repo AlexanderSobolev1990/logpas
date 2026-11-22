@@ -1,64 +1,16 @@
 #include "vault.hpp"
-#include <boost/property_tree/ptree.hpp>
-#include <boost/property_tree/json_parser.hpp>
+#include "text.hpp"
+#include <boost/property_tree/json_parser/detail/read.hpp>
 #include <set>
-#include <streambuf>
 #include <stdexcept>
 
 namespace {
-void wipe_tree(boost::property_tree::ptree& tree) {
-    for (auto& item : tree) wipe_tree(item.second);
-    secure_clear(tree.data());
-}
-struct TreeGuard {
-    boost::property_tree::ptree& tree;
-    ~TreeGuard() { wipe_tree(tree); }
-};
-enum class JsonKind { Object, Array, String, Scalar };
-// PropertyTree erases container types. Keep the parser's value kinds in the
-// same preorder as its tree, so an object cannot impersonate an entries array.
-class JsonCallbacks : public boost::property_tree::json_parser::detail::standard_callbacks<boost::property_tree::ptree> {
-public:
-    using Base = boost::property_tree::json_parser::detail::standard_callbacks<boost::property_tree::ptree>;
-    std::vector<JsonKind> kinds;
-    void on_begin_object() { kinds.push_back(JsonKind::Object); Base::on_begin_object(); }
-    void on_begin_array() { kinds.push_back(JsonKind::Array); Base::on_begin_array(); }
-    void on_begin_string() {
-        Base::on_begin_string();
-        if (!is_key()) kinds.push_back(JsonKind::String);
-    }
-    void on_null() { kinds.push_back(JsonKind::Scalar); Base::on_null(); }
-    void on_boolean(bool value) { kinds.push_back(JsonKind::Scalar); Base::on_boolean(value); }
-    template<class Range> void on_number(Range value) { kinds.push_back(JsonKind::Scalar); Base::on_number(value); }
-};
-class OutputBuffer : public std::streambuf {
-public:
-    explicit OutputBuffer(SecretBytes& data) : data_(data) {}
-protected:
-    int_type overflow(int_type c) override {
-        if (!traits_type::eq_int_type(c, traits_type::eof())) data_.push_back(traits_type::to_char_type(c));
-        return traits_type::not_eof(c);
-    }
-    std::streamsize xsputn(const char* data, std::streamsize size) override {
-        data_.append(data, static_cast<size_t>(size)); return size;
-    }
-private:
-    SecretBytes& data_;
-};
-bool valid_utf8(const std::string& value) {
+bool valid_utf8(SecretView value) {
     for (size_t i = 0; i < value.size();) {
-        const auto lead = static_cast<unsigned char>(value[i]);
-        if (lead < 0x80) { ++i; continue; }
-        const size_t length = lead >= 0xc2 && lead <= 0xdf ? 2 :
-            lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
-        if (!length || length > value.size() - i) return false;
-        for (size_t j = 1; j < length; ++j)
-            if ((static_cast<unsigned char>(value[i + j]) & 0xc0) != 0x80) return false;
-        const auto second = static_cast<unsigned char>(value[i + 1]);
-        // Reject overlong encodings, surrogates and values above U+10FFFF.
-        if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) ||
-            (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90)) return false;
-        i += length;
+        if (static_cast<unsigned char>(value.data()[i]) < 128) { ++i; continue; }
+        const auto point = decode_utf8(value, i);
+        if (!point.valid) return false;
+        i += point.size;
     }
     return true;
 }
@@ -70,9 +22,105 @@ void validate(const Entry& e) {
             if (c < 32 || c == 127) throw std::runtime_error("site and login must not contain control characters");
     if (e.site.empty() || e.login.empty() || e.password.empty())
         throw std::runtime_error("site, login and password must not be empty");
-    for (const auto* field : {&e.site, &e.login, &e.password})
-        if (!valid_utf8(*field)) throw std::runtime_error("site, login and entry password must contain valid UTF-8");
+    for (const auto field : {SecretView(e.site), SecretView(e.login), SecretView(e.password)})
+        if (!valid_utf8(field)) throw std::runtime_error("site, login and entry password must contain valid UTF-8");
 }
+
+// Reuse Boost's JSON grammar and Unicode decoder, but never build a PropertyTree
+// or decode a password into std::string. Every token grows in locked, wiping
+// memory and partially parsed records clean themselves up on all error paths.
+class JsonCallbacks {
+public:
+    using char_type = char;
+    std::vector<Entry> entries;
+    void on_begin_object() {
+        if (phase_ == Phase::Start) phase_ = Phase::RootKey;
+        else if (phase_ == Phase::Entries) {
+            if (entries.size() >= Vault::MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
+            entry_ = Entry{}; fields_ = 0; phase_ = Phase::EntryKey;
+        } else invalid();
+    }
+    void on_end_object() {
+        if (phase_ == Phase::RootKey && root_field_) phase_ = Phase::Done;
+        else if (phase_ == Phase::EntryKey) {
+            if (fields_ != 7) throw std::runtime_error("entry requires site, login and password");
+            validate(entry_);
+            if (!sites_.insert(entry_.site).second) throw std::runtime_error("duplicate site");
+            entries.push_back(std::move(entry_)); phase_ = Phase::Entries;
+        } else invalid();
+    }
+    void on_begin_array() {
+        if (phase_ != Phase::RootValue) invalid();
+        phase_ = Phase::Entries;
+    }
+    void on_end_array() {
+        if (phase_ != Phase::Entries) invalid();
+        phase_ = Phase::RootKey;
+    }
+    void on_begin_string() {
+        if (phase_ != Phase::RootKey && phase_ != Phase::EntryKey &&
+            phase_ != Phase::RootValue && phase_ != Phase::EntryValue) invalid();
+        current_token().clear();
+        if (phase_ == Phase::EntryValue && field_ == 4) entry_.password.reserve(64);
+    }
+    template<class Range> void on_code_units(Range value) {
+        const size_t size = static_cast<size_t>(std::distance(value.begin(), value.end()));
+        check_size(size);
+        if (size) current_token().append(&*value.begin(), size);
+    }
+    void on_code_unit(char value) { check_size(1); current_token().push_back(value); }
+    void on_end_string() {
+        const bool password = phase_ == Phase::EntryValue && field_ == 4;
+        if (phase_ == Phase::RootKey) {
+            if (root_field_ || !(token_ == "entries"))
+                throw std::runtime_error("vault must contain exactly one entries field");
+            root_field_ = true; phase_ = Phase::RootValue;
+        } else if (phase_ == Phase::EntryKey) {
+            field_ = token_ == "site" ? 1u : token_ == "login" ? 2u : token_ == "password" ? 4u : 0u;
+            if (!field_ || (fields_ & field_)) throw std::runtime_error("unknown, duplicate or nested entry field");
+            fields_ |= field_; phase_ = Phase::EntryValue;
+        } else if (phase_ == Phase::RootValue) {
+            // Compatibility with the old empty PropertyTree array encoding.
+            if (!token_.empty()) invalid();
+            phase_ = Phase::RootKey;
+        } else if (phase_ == Phase::EntryValue) {
+            if (!password) (field_ == 1 ? entry_.site : entry_.login).assign(token_.data(), token_.size());
+            phase_ = Phase::EntryKey;
+        } else invalid();
+        if (!password) token_.clear();
+    }
+    void on_null() { scalar("null"); }
+    void on_boolean(bool value) { scalar(value ? "true" : "false"); }
+    template<class Range> void on_number(Range value) {
+        if (phase_ != Phase::EntryValue) invalid();
+        on_begin_string(); on_code_units(value); on_end_string();
+    }
+    void on_begin_number() { if (phase_ != Phase::EntryValue) invalid(); on_begin_string(); }
+    void on_digit(char value) { on_code_unit(value); }
+    void on_end_number() { on_end_string(); }
+    void finish() const { if (phase_ != Phase::Done) invalid(); }
+private:
+    enum class Phase { Start, RootKey, RootValue, Entries, EntryKey, EntryValue, Done };
+    [[noreturn]] static void invalid() { throw std::runtime_error("invalid entries array or entry object"); }
+    SecretBytes& current_token() { return phase_ == Phase::EntryValue && field_ == 4 ? entry_.password : token_; }
+    const SecretBytes& current_token() const { return phase_ == Phase::EntryValue && field_ == 4 ? entry_.password : token_; }
+    void check_size(size_t extra) const {
+        const size_t limit = phase_ == Phase::EntryValue ? (field_ == 4 ? 65536 : 4096) :
+            phase_ == Phase::RootValue ? 0 : 8;
+        if (extra > limit || current_token().size() > limit - extra)
+            throw std::runtime_error("vault field exceeds its size limit");
+    }
+    void scalar(const char* value) {
+        if (phase_ != Phase::EntryValue) invalid();
+        on_begin_string(); current_token().append(value, std::strlen(value)); on_end_string();
+    }
+    Phase phase_ = Phase::Start;
+    bool root_field_ = false;
+    unsigned fields_ = 0, field_ = 0;
+    Entry entry_;
+    SecretBytes token_;
+    std::set<std::string> sites_;
+};
 }
 void Vault::add(const Entry& e) {
     validate(e);
@@ -103,8 +151,7 @@ void Vault::parse_json(SecretBytes& json) {
     if (json.empty() || json.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid input JSON size");
     unsigned depth = 0;
     // A nonempty valid vault with N records has 7*N+2 opening delimiters,
-    // commas and colons. Bound the tree's breadth before PropertyTree allocates
-    // nodes; a few MiB of empty objects must not consume hundreds of MiB.
+    // commas and colons. Bound structural work before decoding any fields.
     size_t elements = 0;
     constexpr size_t element_budget = 7 * MAX_ENTRIES + 2;
     bool quoted = false, escaped = false;
@@ -127,71 +174,27 @@ void Vault::parse_json(SecretBytes& json) {
         }
     }
     JsonCallbacks callbacks;
-    auto& root = callbacks.output();
-    TreeGuard guard{root};
     boost::property_tree::json_parser::detail::utf8_utf8_encoding encoding;
     boost::property_tree::json_parser::detail::read_json_internal(
         json.data(), json.data() + json.size(), encoding, callbacks, "");
-    auto kind = callbacks.kinds.begin();
-    const auto next_kind = [&]() {
-        if (kind == callbacks.kinds.end()) throw std::runtime_error("invalid JSON structure");
-        return *kind++;
-    };
-    std::vector<Entry> parsed;
-    std::set<std::string> sites;
-    if (next_kind() != JsonKind::Object || root.size() != 1 || root.front().first != "entries")
-        throw std::runtime_error("vault must contain exactly one entries field");
-    const auto& array = root.get_child("entries");
-    const auto array_kind = next_kind();
-    if (array_kind != JsonKind::Array &&
-        !(array_kind == JsonKind::String && array.empty() && array.data().empty()))
-        throw std::runtime_error("invalid entries array");
-    if (array.size() > MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
-    // Older LOGPAS versions serialize an empty array as an empty string.
-    if (!array.data().empty()) throw std::runtime_error("invalid entries array");
-    for (const auto& item : array) {
-        if (!item.first.empty() || next_kind() != JsonKind::Object)
-            throw std::runtime_error("invalid entry object");
-        std::set<std::string> fields;
-        for (const auto& field : item.second) {
-            const auto field_kind = next_kind();
-            if ((field.first != "site" && field.first != "login" && field.first != "password") ||
-                !fields.insert(field.first).second || !field.second.empty() ||
-                field_kind == JsonKind::Array || field_kind == JsonKind::Object)
-                throw std::runtime_error("unknown, duplicate or nested entry field");
-        }
-        if (fields.size() != 3) throw std::runtime_error("entry requires site, login and password");
-        Entry e;
-        e.site = item.second.get_child("site").data();
-        e.login = item.second.get_child("login").data();
-        e.password = item.second.get_child("password").data();
-        validate(e);
-        if (!sites.insert(e.site).second) throw std::runtime_error("duplicate site");
-        parsed.push_back(e);
-    }
-    if (kind != callbacks.kinds.end()) throw std::runtime_error("invalid JSON structure");
-    entries.swap(parsed);
+    callbacks.finish();
+    entries.swap(callbacks.entries);
 }
 SecretBytes Vault::dump_json() const {
     if (entries.size() > MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
     if (entries.empty()) { SecretBytes empty; empty.append("{\"entries\":[]}\n", 15); return empty; }
-    boost::property_tree::ptree root;
-    TreeGuard guard{root};
-    boost::property_tree::ptree array;
-    TreeGuard array_guard{array};
-    for (const auto& e : entries) {
-        boost::property_tree::ptree item;
-        TreeGuard item_guard{item};
-        item.put("site", e.site); item.put("login", e.login); item.put("password", e.password);
-        array.push_back(std::make_pair("", item));
-    }
-    root.add_child("entries", array);
     SecretBytes result;
-    OutputBuffer buffer(result);
-    std::ostream output(&buffer);
-    try {
-        boost::property_tree::write_json(output, root, true);
-        if (!output.good()) throw std::runtime_error("json serialization failed");
-    } catch (...) { result.clear(); throw; }
+    result.append("{\n    \"entries\": [\n");
+    // Stream fields directly into locked, wiping memory without a second tree.
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        result.append("        {\n            \"site\": "); append_json_string(result, e.site);
+        result.append(",\n            \"login\": "); append_json_string(result, e.login);
+        result.append(",\n            \"password\": "); append_json_string(result, e.password);
+        result.append(i + 1 == entries.size() ? "\n        }\n" : "\n        },\n");
+        if (result.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid vault data size");
+    }
+    result.append("    ]\n}\n");
+    if (result.size() > 32 * 1024 * 1024) throw std::runtime_error("invalid vault data size");
     return result;
 }

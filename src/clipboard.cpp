@@ -109,6 +109,8 @@ bool run_command(const std::vector<std::string>& args, bool writing,
     const auto deadline = std::min(BootClock::now() + std::chrono::seconds(2), budget);
     size_t offset = 0;
     bool transferred = false, exited = false;
+    SecretBytes bytes;
+    if (!writing) bytes.resize(1024);
     int status = 0;
     while (!exited || !transferred) {
         if ((!finishing && interruption_signal()) || BootClock::now() >= deadline) return false;
@@ -125,14 +127,12 @@ bool run_command(const std::vector<std::string>& args, bool writing,
             if (n > 0) offset += static_cast<size_t>(n);
             else if (n < 0 && errno != EAGAIN && errno != EINTR) return false;
         } else {
-            char bytes[1024];
-            const ssize_t n = read(pipe.get(), bytes, sizeof(bytes));
+            const ssize_t n = read(pipe.get(), bytes.mutable_data(), bytes.size());
             if (n > 0) {
-                if (output.size() + static_cast<size_t>(n) > 65536) { sodium_memzero(bytes, sizeof(bytes)); return false; }
-                output.append(bytes, static_cast<size_t>(n));
+                if (output.size() + static_cast<size_t>(n) > 65536) return false;
+                output.append(bytes.data(), static_cast<size_t>(n));
             } else if (n == 0) { pipe.reset(); transferred = true; }
-            else if (errno != EAGAIN && errno != EINTR) { sodium_memzero(bytes, sizeof(bytes)); return false; }
-            sodium_memzero(bytes, sizeof(bytes));
+            else if (errno != EAGAIN && errno != EINTR) return false;
         }
     }
     const bool success = WIFEXITED(status) && WEXITSTATUS(status) == 0;

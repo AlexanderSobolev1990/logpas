@@ -28,6 +28,11 @@ extern "C" int __real_link(const char*, const char*);
 extern "C" int __real_close(int);
 extern "C" int __real_clock_gettime(clockid_t, timespec*);
 extern "C" int __real_prctl(int, ...);
+extern "C" int __real_sodium_mlock(void*, size_t);
+extern "C" int __wrap_sodium_mlock(void* pointer, size_t size) {
+    if (__real_getenv("LOGPAS_TEST_MLOCK_ERROR")) { errno = ENOMEM; return -1; }
+    return __real_sodium_mlock(pointer, size);
+}
 extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* value) {
     const int result = __real_clock_gettime(clock, value);
     const char* path = __real_getenv("LOGPAS_TEST_CLOCK_FILE");
@@ -150,12 +155,15 @@ extern "C" char* __wrap_getenv(const char* name) {
 extern "C" int __wrap_rename(const char* source, const char* destination) {
     if (std::strstr(source, "/vault.tmp.")) pause_save("before-replace");
     if ((save_fault("rename-backup") && std::strstr(source, "/vault.bak.tmp")) ||
-        (save_fault("replace") && std::strstr(source, "/vault.tmp."))) {
+        (save_fault("replace") && std::strstr(source, "/vault.tmp.")) ||
+        (save_fault("replace-rekey-backup") && std::strstr(source, "/vault.rekey.tmp."))) {
         errno = EIO; return -1;
     }
     const char* fault = __real_getenv("LOGPAS_TEST_CRASH_AT");
     if (fault && std::strcmp(fault, "before-replace") == 0 && std::strstr(source, "/vault.tmp.")) _exit(77);
     const int result = __real_rename(source, destination);
+    if (result == 0 && fault && std::strcmp(fault, "after-rekey-backup") == 0 &&
+        std::strstr(source, "/vault.rekey.tmp.")) _exit(77);
     if (result == 0 && std::strstr(source, "/vault.tmp.")) replaced = true;
     if (result == 0 && fault && std::strcmp(fault, "after-replace") == 0 && std::strstr(source, "/vault.tmp.")) _exit(77);
     return result;
@@ -163,7 +171,8 @@ extern "C" int __wrap_rename(const char* source, const char* destination) {
 extern "C" int __wrap_fsync(int fd) {
     struct stat st{};
     if (export_fault("flush") && temporary_export(fd)) { errno = EIO; return -1; }
-    if (save_fault("sync-temp") && temporary_vault(fd)) { errno = EIO; return -1; }
+    if ((save_fault("sync-temp") && temporary_vault(fd)) ||
+        (save_fault("sync-rekey-temp") && descriptor_contains(fd, "/vault.rekey.tmp."))) { errno = EIO; return -1; }
     if (save_fault("sync-backup") && !replaced && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
         errno = EIO; return -1;
     }
@@ -176,7 +185,8 @@ extern "C" int __wrap_fsync(int fd) {
 }
 extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size) {
     if (export_fault("write") && temporary_export(fd)) { errno = ENOSPC; return -1; }
-    if (save_fault("write-temp") && temporary_vault(fd)) { errno = ENOSPC; return -1; }
+    if ((save_fault("write-temp") && temporary_vault(fd)) ||
+        (save_fault("write-rekey-temp") && descriptor_contains(fd, "/vault.rekey.tmp."))) { errno = ENOSPC; return -1; }
     return __real_write(fd, data, size);
 }
 extern "C" int __wrap_link(const char* source, const char* destination) {
@@ -185,6 +195,7 @@ extern "C" int __wrap_link(const char* source, const char* destination) {
 }
 extern "C" int __wrap_close(int fd) {
     const bool fail = (save_fault("close-temp") && temporary_vault(fd)) ||
+                      (save_fault("close-rekey-temp") && descriptor_contains(fd, "/vault.rekey.tmp.")) ||
                       (export_fault("close") && temporary_export(fd));
     const int result = __real_close(fd);
     if (fail) { errno = EIO; return -1; }

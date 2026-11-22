@@ -226,17 +226,16 @@ public:
         // A sync flushes the receive request without depending on the owner
         // finishing the transfer. Large values are drained from the pipe below.
         roundtrip();
+        SecretBytes bytes;
+        bytes.resize(1024);
         for (;;) {
             check_deadline(deadline_, finishing_);
-            char bytes[1024];
-            const ssize_t count = ::read(reader.get(), bytes, sizeof(bytes));
+            const ssize_t count = ::read(reader.get(), bytes.mutable_data(), bytes.size());
             if (count > 0) {
                 if (value.size() + static_cast<size_t>(count) > 65536) {
-                    sodium_memzero(bytes, sizeof(bytes)); return false;
+                    return false;
                 }
-                try { value.append(bytes, static_cast<size_t>(count)); }
-                catch (...) { sodium_memzero(bytes, sizeof(bytes)); throw; }
-                sodium_memzero(bytes, sizeof(bytes));
+                value.append(bytes.data(), static_cast<size_t>(count));
             } else if (!count) return true;
             else if (errno != EAGAIN && errno != EINTR) return false;
             else {

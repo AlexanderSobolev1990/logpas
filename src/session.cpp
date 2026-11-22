@@ -26,7 +26,7 @@
 namespace {
 using Clock = BootClock;
 using Fd = OwnedFd;
-constexpr std::uint32_t MAGIC = 0x4c505334;
+constexpr std::uint32_t MAGIC = 0x4c505337;
 constexpr size_t MAX_JSON = 32 * 1024 * 1024;
 void check_peer(int fd) {
     struct ucred credentials{};
@@ -65,7 +65,7 @@ std::string socket_path() {
     unsigned char hash[16];
     crypto_generichash(hash, sizeof(hash), reinterpret_cast<const unsigned char*>(identity.data()), identity.size(), nullptr, 0);
     char hex[33]; sodium_bin2hex(hex, sizeof(hex), hash, sizeof(hash));
-    return directory + "/" + hex + "-v4.sock";
+    return directory + "/" + hex + "-v7.sock";
 }
 sockaddr_un address_of(const std::string& path) {
     sockaddr_un address{}; address.sun_family = AF_UNIX;
@@ -183,34 +183,50 @@ void get_text(SocketStream& stream, std::string& text, size_t maximum) {
 void send_request(int fd, const Request& request) {
     SocketStream stream(fd, 10);
     stream.put32(MAGIC); stream.put32(static_cast<std::uint32_t>(request.command));
-    stream.put32(request.timeout); stream.put32(request.authenticated ? 1 : 0); stream.put64(request.ticket);
+    const unsigned flags = (request.authenticated ? 1u : 0u) | (request.inherit_timeout ? 2u : 0u) |
+        (request.by_number ? 4u : 0u) | (request.table ? 8u : 0u) |
+        (request.keep_login ? 16u : 0u) | (request.keep_password ? 32u : 0u);
+    stream.put32(request.timeout); stream.put32(flags); stream.put64(request.ticket);
     put_field(stream, request.site.data(), request.site.size());
     put_field(stream, request.login.data(), request.login.size());
     put_field(stream, request.password.data(), request.password.size());
     put_field(stream, request.new_password.data(), request.new_password.size());
     put_field(stream, request.entry_password.data(), request.entry_password.size());
     put_field(stream, request.json.data(), request.json.size());
+    put_field(stream, request.scope.data(), request.scope.size());
+    stream.put32(request.columns);
+    stream.put64(request.selection);
+    stream.send(request.entry_revision.data(), request.entry_revision.size());
 }
 Request receive_request(int fd, bool lock_only = false) {
     SocketStream stream(fd, 2);
     if (stream.get32() != MAGIC) throw std::runtime_error("unsupported session protocol");
     const auto command = stream.get32();
-    if (command < static_cast<unsigned>(Command::Info) || command > static_cast<unsigned>(Command::Export))
+    if (command < static_cast<unsigned>(Command::Info) || command > static_cast<unsigned>(Command::PurgeBackup))
         throw std::runtime_error("unknown session command");
     if (lock_only && command != static_cast<unsigned>(Command::Lock))
         throw std::runtime_error("control socket only accepts lock requests");
     Request request; request.command = static_cast<Command>(command);
     request.timeout = stream.get32();
     const auto flags = stream.get32();
-    if (flags > 1 || request.timeout > 3600) throw std::runtime_error("invalid session options");
-    request.authenticated = flags != 0; request.ticket = stream.get64();
-    const bool control = request.command == Command::Info || request.command == Command::Lock || request.command == Command::Forget;
+    if (flags > 63 || request.timeout > 3600) throw std::runtime_error("invalid session options");
+    request.authenticated = flags & 1; request.inherit_timeout = flags & 2;
+    request.by_number = flags & 4; request.table = flags & 8;
+    request.keep_login = flags & 16; request.keep_password = flags & 32;
+    request.ticket = stream.get64();
+    const bool control = request.command == Command::Info || request.command == Command::Lock || request.command == Command::Forget ||
+        request.command == Command::Status || request.command == Command::PublishList;
     get_text(stream, request.site, control ? 0 : 4096);
     get_text(stream, request.login, control ? 0 : 4096);
     get_field(stream, request.password, control ? 0 : Password::MAX_SIZE);
     get_field(stream, request.new_password, control ? 0 : Password::MAX_SIZE);
     get_field(stream, request.entry_password, control ? 0 : Password::MAX_SIZE);
     get_field(stream, request.json, request.command == Command::Import ? MAX_JSON : 0);
+    get_text(stream, request.scope, 128);
+    request.columns = stream.get32();
+    if (request.columns < 20 || request.columns > 240) throw std::runtime_error("invalid table width");
+    request.selection = stream.get64();
+    stream.receive(request.entry_revision.data(), request.entry_revision.size());
     if (control && request.authenticated) throw std::runtime_error("control requests cannot authenticate");
     return request;
 }
@@ -218,6 +234,8 @@ void send_response(int fd, const Response& response) {
     SocketStream stream(fd, 5);
     stream.put32(MAGIC); stream.put32(static_cast<std::uint32_t>(response.result));
     stream.put32(response.flags); stream.put64(response.ticket); stream.put64(response.auth_epoch);
+    stream.put64(response.selection);
+    stream.send(response.entry_revision.data(), response.entry_revision.size());
     const auto message = response.message.substr(0, 4096);
     put_field(stream, message.data(), message.size());
     put_field(stream, response.payload.data(), response.payload.size());
@@ -230,6 +248,8 @@ Response receive_response(int fd) {
     if (result > static_cast<unsigned>(Result::DurabilityUncertain)) throw std::runtime_error("invalid session result");
     response.result = static_cast<Result>(result); response.flags = stream.get32(); response.ticket = stream.get64();
     response.auth_epoch = stream.get64();
+    response.selection = stream.get64();
+    stream.receive(response.entry_revision.data(), response.entry_revision.size());
     get_text(stream, response.message, 4096); get_field(stream, response.payload, MAX_JSON);
     return response;
 }
@@ -248,12 +268,12 @@ struct BackgroundThreads {
     }
 };
 }
-Response session_request(Request& request, bool start) {
+Response session_request(Request& request, bool start, bool preserve_password) {
     Fd fd = connection(start, request.command == Command::Lock);
     if (fd.get() < 0) return Response{};
     try {
         send_request(fd.get(), request);
-        request.password.clear();
+        if (!preserve_password) request.password.clear();
         return receive_response(fd.get());
     } catch (const std::exception& error) {
         request.password.clear();

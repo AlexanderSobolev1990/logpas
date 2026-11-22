@@ -109,8 +109,8 @@ SecretBytes decrypt_data(const std::vector<unsigned char>& cipher,
     }
 
     EvpCipherContext ctx;
-    std::vector<unsigned char> out(cipher.size() + 16);
-    SecureBufferGuard out_guard(out);
+    SecretBytes out;
+    out.resize(cipher.size() + 16);
     int len = 0, total = 0;
 
     check_evp(
@@ -124,7 +124,7 @@ SecretBytes decrypt_data(const std::vector<unsigned char>& cipher,
     check_evp(
         EVP_DecryptUpdate(
             ctx.get(),
-            out.data(),
+            reinterpret_cast<unsigned char*>(out.mutable_data()),
             &len,
             cipher.data(),
             static_cast<int>(cipher.size())
@@ -139,14 +139,12 @@ SecretBytes decrypt_data(const std::vector<unsigned char>& cipher,
         "decrypt tag setup failed"
     );
 
-    if (EVP_DecryptFinal_ex(ctx.get(), out.data() + total, &len) <= 0) {
+    if (EVP_DecryptFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(out.mutable_data()) + total, &len) <= 0) {
         throw std::runtime_error("bad password or corrupted vault");
     }
 
     total += len;
 
-    SecretBytes plain;
-    plain.append(reinterpret_cast<char*>(out.data()), static_cast<size_t>(total));
-    secure_clear(out);
-    return plain;
+    out.resize(static_cast<size_t>(total));
+    return out;
 }

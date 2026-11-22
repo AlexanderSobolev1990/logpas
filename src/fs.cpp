@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
+#include <memory>
 
 namespace {
 constexpr size_t MAX_VAULT_SIZE = 32 * 1024 * 1024;
@@ -22,7 +23,9 @@ using FileDescriptor = OwnedFd;
 class TemporaryPath {
 public:
     explicit TemporaryPath(std::string name) : path(std::move(name)) {}
-    ~TemporaryPath() { unlink(path.c_str()); }
+    TemporaryPath(const TemporaryPath&) = delete;
+    TemporaryPath(TemporaryPath&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    ~TemporaryPath() { if (!path.empty()) unlink(path.c_str()); }
     std::string path;
 };
 std::string vault_path(bool backup = false) {
@@ -89,9 +92,9 @@ bool vault_exists(bool backup) {
     if (errno == ENOENT) return false;
     throw std::runtime_error("cannot inspect vault file");
 }
-VaultStamp current_vault_stamp() {
+VaultStamp current_vault_stamp(bool backup) {
     struct stat st{};
-    if (lstat(vault_path().c_str(), &st) != 0) throw std::runtime_error("cannot stat vault file");
+    if (lstat(vault_path(backup).c_str(), &st) != 0) throw std::runtime_error("cannot stat vault file");
     check_regular(st);
     return stamp_of(st);
 }
@@ -144,10 +147,42 @@ static bool read_vault(VaultData& data, bool backup) {
     data.stamp = stamp_of(st);
     return true;
 }
-static SaveResult write_vault(const VaultData& data, bool keep_backup, int client_fd) {
+// Called only under an exclusive transaction after service authorization.
+// Live writers use the same lock, so these reserved names belong to abandoned
+// writes. Remove directory entries, never follow links or recurse into folders.
+static void remove_abandoned_stages() {
+    DIR* raw = opendir(storage_dir().c_str());
+    if (!raw) throw std::runtime_error("cannot inspect abandoned vault files");
+    std::unique_ptr<DIR, int(*)(DIR*)> directory(raw, closedir);
+    for (;;) {
+        errno = 0;
+        dirent* entry = readdir(directory.get());
+        if (!entry) {
+            if (errno) throw std::runtime_error("cannot read abandoned vault directory");
+            break;
+        }
+        const std::string name = entry->d_name;
+        const auto generated_name = [&](const char* prefix) {
+            const size_t size = std::strlen(prefix);
+            return name.size() == size + 6 && name.compare(0, size, prefix) == 0 &&
+                name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", size) == std::string::npos;
+        };
+        if (name != "vault.bak.tmp" && !generated_name("vault.tmp.") && !generated_name("vault.rekey.tmp.")) continue;
+        struct stat st{};
+        if (fstatat(dirfd(directory.get()), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            throw std::runtime_error("cannot inspect abandoned vault file");
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != getuid())
+            throw std::runtime_error("unsafe abandoned vault file");
+        if (unlinkat(dirfd(directory.get()), name.c_str(), 0) != 0 && errno != ENOENT)
+            throw std::runtime_error("cannot remove abandoned vault file");
+    }
+}
+static TemporaryPath stage_vault(const VaultData& data, const char* prefix) {
     if (data.salt.size() != 16 || data.nonce.size() != 12 || data.tag.size() != 16 ||
         data.cipher.size() > MAX_VAULT_SIZE - 51) throw std::runtime_error("invalid vault data size");
-    std::string pattern = storage_dir() + "/vault.tmp.XXXXXX";
+    std::string pattern = storage_dir() + "/" + prefix + "XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end()); name.push_back('\0');
     FileDescriptor fd(mkstemp(name.data()));
     if (fd.get() < 0) throw std::runtime_error("cannot create temporary vault");
@@ -161,6 +196,15 @@ static SaveResult write_vault(const VaultData& data, bool keep_backup, int clien
     write_all(fd.get(), data.cipher.data(), data.cipher.size());
     if (fsync(fd.get()) != 0) throw std::runtime_error("cannot sync temporary vault");
     fd.finish();
+    return temporary;
+}
+static SaveResult write_vault(const VaultData& data, bool keep_backup, int client_fd,
+                              const VaultData* replacement_backup) {
+    remove_abandoned_stages();
+    auto temporary = stage_vault(data, "vault.tmp.");
+    std::unique_ptr<TemporaryPath> rekeyed;
+    if (replacement_backup)
+        rekeyed.reset(new TemporaryPath(stage_vault(*replacement_backup, "vault.rekey.tmp.")));
     // Cancellation is still safe here: only a temporary encrypted file was
     // written. Once backup/replacement starts, finish the atomic transaction.
     check_client_connected(client_fd);
@@ -170,9 +214,12 @@ static SaveResult write_vault(const VaultData& data, bool keep_backup, int clien
         TemporaryPath backup(storage_dir() + "/vault.bak.tmp");
         if (unlink(backup.path.c_str()) != 0 && errno != ENOENT)
             throw std::runtime_error("cannot remove stale backup link");
-        if (link(vault_path().c_str(), backup.path.c_str()) != 0 ||
-            rename(backup.path.c_str(), vault_path(true).c_str()) != 0)
-            throw std::runtime_error("cannot back up vault");
+        if (rekeyed) {
+            if (rename(rekeyed->path.c_str(), vault_path(true).c_str()) != 0)
+                throw std::runtime_error("cannot replace re-encrypted backup");
+        } else if (link(vault_path().c_str(), backup.path.c_str()) != 0 ||
+                   rename(backup.path.c_str(), vault_path(true).c_str()) != 0)
+                throw std::runtime_error("cannot back up vault");
         sync_directory();
     }
     if (rename(temporary.path.c_str(), vault_path().c_str()) != 0)
@@ -186,14 +233,24 @@ VaultTransaction::VaultTransaction(bool exclusive, bool backup, int client_fd)
     check_client_connected(client_fd_);
     exists_ = read_vault(data_, backup);
 }
-SaveResult VaultTransaction::save(VaultData& data, bool keep_backup) {
+SaveResult VaultTransaction::save(VaultData& data, bool keep_backup, const VaultData* replacement_backup) {
     if (!exclusive_) throw std::logic_error("cannot write a read-only vault transaction");
     check_client_connected(client_fd_);
-    const auto result = write_vault(data, keep_backup, client_fd_);
+    const auto result = write_vault(data, keep_backup, client_fd_, replacement_backup);
     exists_ = true;
     try { data.stamp = current_vault_stamp(); }
     catch (...) { return SaveResult::DurabilityUncertain; }
     return result;
+}
+SaveResult VaultTransaction::purge_backup() {
+    if (!exclusive_) throw std::logic_error("cannot remove a backup in a read-only transaction");
+    check_client_connected(client_fd_);
+    if (!vault_exists(true)) throw std::runtime_error("backup not found");
+    remove_abandoned_stages();
+    if (unlink(vault_path(true).c_str()) != 0) throw std::runtime_error("cannot remove backup");
+    try { sync_directory(); }
+    catch (...) { return SaveResult::DurabilityUncertain; }
+    return SaveResult::Durable;
 }
 void remove_legacy_key_cache() {
     DIR* dir = opendir(storage_dir().c_str());

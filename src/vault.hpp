@@ -14,6 +14,7 @@ public:
     bool remove(const std::string& site);
     const Entry* find(const std::string& site) const;
     std::vector<std::string> search_sites(const std::string& q) const;
+    const std::vector<Entry>& records() const { return entries; }
 private:
     std::vector<Entry> entries;
 };

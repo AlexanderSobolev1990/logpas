@@ -24,6 +24,15 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 MASTER = 'legacy-master'
 
 
+class RpcResponse(tuple):
+    def __new__(cls, values, epoch, selection, revision):
+        response = super().__new__(cls, values)
+        response.auth_epoch = epoch
+        response.selection = selection
+        response.entry_revision = revision
+        return response
+
+
 def process_identity(pid):
     """Track one live Linux process, including its birth time; zombies exited."""
     try:
@@ -34,8 +43,10 @@ def process_identity(pid):
 
 
 class Terminal:
-    def __init__(self, args, env, controlling=False):
+    def __init__(self, args, env, controlling=False, columns=None):
         self.master, self.slave = pty.openpty()
+        if columns:
+            fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, columns, 0, 0))
         self.attributes = termios.tcgetattr(self.slave)
         self.output = b''
         self.position = 0
@@ -123,7 +134,7 @@ else:
         self.env['UBSAN_OPTIONS'] = self.env.get('UBSAN_OPTIONS', '') + ':halt_on_error=1:print_stacktrace=1:log_path=' + str(self.root / 'ubsan')
         for name in ['WAYLAND_DISPLAY', 'LOGPAS_CACHE_SECONDS', 'LOGPAS_TEST_CRASH_AT', 'LOGPAS_TEST_READ_ERROR', 'LOGPAS_TEST_SYNC_ERROR',
                      'LOGPAS_TEST_PRIVACY_ERROR', 'LOGPAS_TEST_PRIVACY_REPORT', 'LOGPAS_TEST_CLOCK_FILE', 'LOGPAS_TEST_PAUSE_AT', 'LOGPAS_TEST_SAVE_FAULT',
-                     'LOGPAS_TEST_EXPORT_FAULT', 'LOGPAS_TEST_INPUT_SIGNAL_AT', 'LOGPAS_TEST_INPUT_SIGNAL']:
+                     'LOGPAS_TEST_EXPORT_FAULT', 'LOGPAS_TEST_INPUT_SIGNAL_AT', 'LOGPAS_TEST_INPUT_SIGNAL', 'LOGPAS_TEST_MLOCK_ERROR']:
             self.env.pop(name, None)
         self.terminals = []
 
@@ -227,11 +238,17 @@ else:
         terminal.send(password)
         return terminal.finish(timeout=timeout)
 
-    def rpc(self, command, ticket=0, authenticated=False, fields=None, timeout=120):
+    def rpc(self, command, ticket=0, authenticated=False, fields=None, timeout=120,
+            inherit=False, by_number=False, table=False, scope='', selection=0,
+            keep_login=False, keep_password=False, columns=100, revision=bytes(32)):
         fields = fields or [b''] * 6
-        path = next(self.runtime.glob('logpas/*-v4.sock'))
-        frame = struct.pack('<IIIIQ', 0x4c505334, command, timeout, int(authenticated), ticket)
-        frame += b''.join(struct.pack('<I', len(value)) + value for value in fields)
+        path = next(self.runtime.glob('logpas/*-v7.sock'))
+        options = int(authenticated) | (2 if inherit else 0) | (4 if by_number else 0) | (8 if table else 0) | (16 if keep_login else 0) | (32 if keep_password else 0)
+        frame = struct.pack('<IIIIQ', 0x4c505337, command, timeout, options, ticket)
+        frame += b''.join(struct.pack('<I', len(value)) + value for value in list(fields) + [scope.encode()])
+        frame += struct.pack('<IQ', columns, selection)
+        self.assertEqual(len(revision), 32)
+        frame += revision
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(10)
             client.connect(str(path))
@@ -244,11 +261,13 @@ else:
                         raise AssertionError('truncated RPC response')
                     data += chunk
                 return data
-            magic, result, flags, token, self.last_auth_epoch = struct.unpack('<IIIQQ', receive(28))
-            self.assertEqual(magic, 0x4c505334)
+            magic, result, flags, token, epoch, selected = struct.unpack('<IIIQQQ', receive(36))
+            self.assertEqual(magic, 0x4c505337)
+            revision = receive(32)
+            self.last_auth_epoch, self.last_selection = epoch, selected
             message = receive(struct.unpack('<I', receive(4))[0])
             payload = receive(struct.unpack('<I', receive(4))[0])
-            return result, flags, token, message, payload
+            return RpcResponse((result, flags, token, message, payload), epoch, selected, revision)
 
     def test_pending_command_reauthenticates_after_timeout(self):
         self.unlock(timeout=2)
@@ -269,24 +288,25 @@ else:
         (self.vault_dir / 'vault.enc.bak').write_bytes(self.vault.read_bytes())
         self.unlock(timeout=2)
         terminal = self.terminal(['--recover'])
-        terminal.expect('Backup master password: ')
-        terminal.send(MASTER)
         terminal.expect('Type RESTORE: ')
         time.sleep(2.5)
         terminal.send('RESTORE')
         code, output = terminal.finish()
         self.assertEqual(code, 0, output)
 
-    def test_server_enforces_fresh_auth_and_never_returns_a_key(self):
+    def test_server_uses_shared_auth_and_never_returns_a_key(self):
         self.unlock()
         result, flags, ticket, message, payload = self.rpc(1)
         self.assertEqual(result, 0)
         self.assertTrue(ticket)
         self.assertEqual(payload, b'')
-        for command in [11, 17, 18]:  # delete, all, export
+        for command in [17, 18]:  # all, export share the active session
             result, _, _, _, payload = self.rpc(command, ticket=ticket)
-            self.assertEqual(result, 1)
-            self.assertEqual(payload, b'')
+            self.assertEqual(result, 0)
+            self.assertIn(b'legacy-secret', payload)
+        result, _, _, _, payload = self.rpc(11, ticket=ticket, fields=[b'missing', b'', b'', b'', b'', b''])
+        self.assertEqual(result, 2)
+        self.assertEqual(payload, b'')
         result, _, _, _, payload = self.rpc(12, ticket=ticket, fields=[b'legacy-site', b'', b'', b'', b'', b''])
         self.assertEqual(result, 0)
         self.assertIn(b'legacy-secret', payload)
@@ -294,11 +314,11 @@ else:
 
     def test_slow_request_does_not_pin_the_key(self):
         self.unlock(timeout=2)
-        path = next(self.runtime.glob('logpas/*-v4.sock'))
+        path = next(self.runtime.glob('logpas/*-v7.sock'))
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(path))
             pid = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-            header = struct.pack('<IIIIQ', 0x4c505334, 1, 120, 0, 0)
+            header = struct.pack('<IIIIQ', 0x4c505337, 1, 120, 0, 0)
             for value in header[:4]:
                 try:
                     client.sendall(bytes([value]))
@@ -371,9 +391,9 @@ else:
 
     def test_malformed_protocol_frames_are_bounded(self):
         self.unlock()
-        path = next(self.runtime.glob('logpas/*-v4.sock'))
+        path = next(self.runtime.glob('logpas/*-v7.sock'))
         rng = random.Random(20261024)
-        frames = [struct.pack('<I', 0x4c505332), struct.pack('<II', 0x4c505334, 999)]
+        frames = [struct.pack('<I', 0x4c505332), struct.pack('<II', 0x4c505337, 999)]
         frames += [bytes(rng.randrange(256) for _ in range(rng.randrange(1, 80))) for _ in range(24)]
         for frame in frames:
             with socket.socket(socket.AF_UNIX) as client:
@@ -492,9 +512,9 @@ else:
         result = self.command(['--show', 'legacy-site'])
         self.assertIn('updated-user', result.stdout)
         self.assertIn('updated-secret', result.stdout)
-        terminal = self.auth(['--del', 'legacy-site'])
-        terminal.expect('Repeat master password: ')
-        terminal.send(MASTER)
+        terminal = self.terminal(['--del', 'legacy-site'])
+        terminal.expect('Delete this record? [y/N]: ')
+        terminal.send('y')
         self.assertEqual(terminal.finish()[0], 0)
         self.assertEqual(self.command(['--show', 'legacy-site']).returncode, 1)
         source = self.root / 'import.json'
@@ -505,8 +525,6 @@ else:
         self.assertEqual(self.vault.read_bytes(), original)
         source.write_text(json.dumps({'entries': [entry]}))
         terminal = self.terminal(['--enc', str(source)])
-        terminal.expect('Current master password: ')
-        terminal.send(MASTER)
         terminal.expect('New master password: ')
         terminal.send('import-master')
         terminal.expect('Repeat new master password: ')
@@ -523,20 +541,15 @@ else:
         os.utime(self.vault, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
         self.assertEqual(self.auth(['--list']).finish()[0], 0)
 
-    def test_fresh_authentication_and_master_password_change(self):
+    def test_shared_authentication_and_master_password_change(self):
         self.unlock()
-        code, output = self.auth(['--all']).finish()
-        self.assertEqual(code, 0, output)
-        self.assertIn('legacy-secret', output)
-        code, output = self.auth(['--dec']).finish()
-        self.assertEqual(code, 0, output)
+        result = self.command(['--all'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('legacy-secret', result.stdout)
+        self.assertEqual(self.command(['--dec']).returncode, 0)
         self.assertEqual(json.loads((self.vault_dir / 'vault.json').read_text())['entries'][0]['site'], 'legacy-site')
-        terminal = self.auth(['--del', 'missing-site'])
-        terminal.expect('Repeat master password: ')
-        terminal.send(MASTER)
-        code, output = terminal.finish()
-        self.assertEqual(code, 1, output)
-        terminal = self.auth(['--passwd'])
+        self.assertEqual(self.command(['--del', 'missing-site']).returncode, 1)
+        terminal = self.terminal(['--passwd'])
         terminal.expect('New master password: ')
         terminal.send('changed-master')
         terminal.expect('Repeat new master password: ')
@@ -545,7 +558,7 @@ else:
         self.assertEqual(code, 0, output)
         self.assertEqual(self.command(['--lock']).returncode, 0)
         self.assertEqual(self.auth(['--list'], 'changed-master').finish()[0], 0)
-        self.assertEqual(self.auth(['--all'], MASTER).finish()[0], 1)
+        self.assertEqual(self.auth(['--all', '--no-cache'], MASTER).finish()[0], 1)
 
     def test_backup_validation_confirmation_and_missing_primary(self):
         original = self.vault.read_bytes()
