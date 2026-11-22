@@ -6,6 +6,7 @@ Run separately from the baseline suite:
 Failures are deliberately not hidden as expected failures.
 """
 import concurrent.futures
+import ctypes.util
 import fcntl
 import itertools
 import json
@@ -27,6 +28,7 @@ from unittest import mock
 
 # The fixture consumes the executable argument and redirects only the test app.
 import regressions as base
+from wayland_mock import Compositor
 
 
 class Scenarios(base.Regressions):
@@ -1011,17 +1013,97 @@ sys.exit(1)
         self.assertIn(str(self.vault_dir / 'vault.json'), output)
 
     def test_export_write_and_flush_failures_are_reported(self):
-        if not Path('/dev/full').exists():
-            self.skipTest('requires the Linux ENOSPC test device')
-        (self.vault_dir / 'vault.json').symlink_to('/dev/full')
-        for stage in ['flush', 'write']:
-            if stage == 'write':
-                self.import_entries([{'site': 'large-export', 'login': 'user', 'password': 'p' * 65536}])
+        destination = self.vault_dir / 'vault.json'
+        destination.write_bytes(b'previous-export')
+        for stage in ['open', 'write', 'flush', 'close', 'replace']:
             original = self.vault.read_bytes()
-            code, output = self.auth(['--dec']).finish()
+            code, output = self.auth(['--dec'], LOGPAS_TEST_EXPORT_FAULT=stage).finish()
             self.assertEqual(code, 1, output)
             self.assertIn('cannot ' + stage + ' export file:', output)
             self.assertEqual(self.vault.read_bytes(), original)
+            self.assertEqual(destination.read_bytes(), b'previous-export')
+            self.assertFalse(list(self.vault_dir.glob('vault.json.tmp.*')))
+
+    def test_export_rejects_symlinks_and_preserves_their_targets(self):
+        original = self.vault.read_bytes()
+        external = self.root / 'public-export'
+        external.write_bytes(b'public-marker')
+        external.chmod(0o644)
+        destination = self.vault_dir / 'vault.json'
+        for target in [external, self.vault]:
+            with self.subTest(target=target):
+                destination.symlink_to(target)
+                code, output = self.auth(['--dec']).finish()
+                self.assertEqual(code, 1, output)
+                self.assertIn('cannot open export file:', output)
+                self.assertEqual(self.vault.read_bytes(), original)
+                self.assertEqual(external.read_bytes(), b'public-marker')
+                self.assertTrue(destination.is_symlink())
+                destination.unlink()
+
+    def test_export_rejects_hard_links_and_special_files(self):
+        original = self.vault.read_bytes()
+        destination = self.vault_dir / 'vault.json'
+        os.link(self.vault, destination)
+        code, output = self.auth(['--dec']).finish()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.vault.read_bytes(), original)
+        destination.unlink()
+        os.mkfifo(destination)
+        code, output = self.auth(['--dec']).finish(timeout=5)
+        self.assertEqual(code, 1, output)
+        self.assertIn('cannot open export file:', output)
+
+    def test_export_atomically_replaces_regular_file_with_private_permissions(self):
+        original = self.vault.read_bytes()
+        destination = self.vault_dir / 'vault.json'
+        for existing in [False, True]:
+            if existing:
+                destination.write_bytes(b'previous-export')
+                destination.chmod(0o666)
+            inode = destination.stat().st_ino if destination.exists() else None
+            code, output = self.auth(['--dec']).finish()
+            self.assertEqual(code, 0, output)
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+            self.assertNotEqual(destination.stat().st_ino, inode)
+            self.assertEqual(json.loads(destination.read_text())['entries'][0]['password'], 'legacy-secret')
+            self.assertEqual(self.vault.read_bytes(), original)
+            self.assertFalse(list(self.vault_dir.glob('vault.json.tmp.*')))
+
+    def test_wrong_entries_container_is_rejected_by_client_and_agent(self):
+        self.unlock()
+        original = self.vault.read_bytes()
+        backup = self.vault_dir / 'vault.enc.bak'
+        backup.write_bytes(original)
+        for document in ['{"entries":{}}', '{"entries":{"":{"site":"s","login":"u","password":"p"}}}']:
+            source = self.root / 'wrong-container.json'
+            source.write_text(document)
+            result = self.command(['--enc', str(source)])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('invalid entries array', result.stderr)
+            self.rpc(1)
+            response = self.rpc(7, ticket=self.last_auth_epoch, authenticated=True,
+                                fields=[b'', b'', base.MASTER.encode(), b'new-master', b'', document.encode()])
+            self.assertEqual(response[0], 2, response)
+            self.assertIn(b'invalid entries array', response[3])
+            self.assertEqual(self.vault.read_bytes(), original)
+            self.assertEqual(backup.read_bytes(), original)
+
+    def test_signals_in_both_terminal_wait_races_restore_the_terminal(self):
+        original = self.vault.read_bytes()
+        for phase in ['wait', 'read']:
+            for number in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT]:
+                with self.subTest(phase=phase, signal=number):
+                    terminal = self.terminal(['--list', '--no-cache'], LOGPAS_TEST_INPUT_SIGNAL_AT=phase,
+                                             LOGPAS_TEST_INPUT_SIGNAL=str(number))
+                    terminal.expect('Master password: ')
+                    if phase == 'read':
+                        terminal.send_bytes(b'x')
+                    self.assertEqual(terminal.process.wait(timeout=3), 128 + number)
+                    self.assertEqual(termios.tcgetattr(terminal.slave), terminal.attributes)
+                    code, output = terminal.finish()
+                    self.assertEqual(code, 128 + number, output)
+                    self.assertEqual(self.vault.read_bytes(), original)
 
     def test_record_limit_cannot_be_bypassed_by_add(self):
         entries = [{'site': str(i), 'login': 'u', 'password': 'p'} for i in range(10000)]
@@ -1219,27 +1301,116 @@ sys.exit(1)
         for selection in ['clipboard', 'primary']:
             self.assertEqual((self.root / selection).read_text(), 'user-' + selection)
 
-    def test_clipboard_wayland_backend_with_fake_helpers(self):
-        fakebin = self.root / 'fakebin'
-        script = '''#!/usr/bin/python3
-import os, sys
-from pathlib import Path
-root = Path(os.environ['LOGPAS_TEST_HOME'])
-path = root / ('primary' if '--primary' in sys.argv else 'clipboard')
-if 'wl-paste' in sys.argv[0]:
-    if path.exists(): sys.stdout.buffer.write(path.read_bytes())
-else:
-    path.write_bytes(sys.stdin.buffer.read())
-'''
+    def native_wayland(self, **options):
+        if not ctypes.util.find_library('wayland-client'):
+            self.skipTest('optional libwayland-client runtime is unavailable')
+        server = Compositor(self.runtime, **options)
+        self.addCleanup(server.close)
+        self.env['WAYLAND_DISPLAY'] = server.path.name
+        # An external writer would leave this marker. Native copy must never
+        # invoke either helper, including for its readback and cleanup.
         for name in ['wl-copy', 'wl-paste']:
-            (fakebin / name).write_text(script)
-            (fakebin / name).chmod(0o700)
-        self.env['WAYLAND_DISPLAY'] = 'wayland-test'
+            helper = self.root / 'fakebin' / name
+            helper.write_text('#!/usr/bin/python3\nimport os\nfrom pathlib import Path\n'
+                              'Path(os.environ["LOGPAS_TEST_HOME"], "unsafe-wayland-helper").touch()\n')
+            helper.chmod(0o700)
+        return server
+
+    def assert_native_wayland_copy(self, **options):
+        server = self.native_wayland(**options)
         self.unlock()
-        self.assert_ok(self.command(['--cl', 'legacy-site']))
-        self.assertEqual((self.root / 'clipboard').read_text(), 'legacy-user')
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.assertIn((False, b'legacy-secret'), server.captured)
+        if server.primary:
+            self.assertIn((True, b'legacy-secret'), server.captured)
+        self.assertFalse((self.root / 'unsafe-wayland-helper').exists())
+        self.assertFalse((self.root / 'clipboard').exists())
+        for path in self.root.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'legacy-secret', path.read_bytes(), str(path))
         self.assert_ok(self.command(['--lock']))
-        self.assertEqual((self.root / 'clipboard').read_text(), '')
+        self.assertEqual(server.selections, [None, None])
+
+    def test_wayland_ext_clipboard_uses_memory_and_pipe_transfers(self):
+        self.assert_native_wayland_copy(protocol='ext')
+
+    def test_wayland_wlr_clipboard_uses_memory_and_pipe_transfers(self):
+        self.assert_native_wayland_copy(protocol='wlr')
+
+    def test_wayland_wlr_v1_without_primary_is_supported(self):
+        self.assert_native_wayland_copy(protocol='wlr', version=1)
+
+    def test_wayland_preserves_user_replacement_while_clearing_primary(self):
+        server = self.native_wayland()
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        server.set_selection(False, b'user-replacement')
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual(server.selections, [b'user-replacement', None])
+
+    def test_wayland_large_password_and_nul_roundtrip(self):
+        server = self.native_wayland()
+        password = 'p' * 65535 + '\0'
+        self.import_entries([{'site': 'wayland-large', 'login': 'user', 'password': password}])
+        self.assert_ok(self.command(['--cp', 'wayland-large']))
+        for primary in [False, True]:
+            self.assertIn((primary, password.encode()), server.captured)
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual(server.selections, [None, None])
+
+    def test_wayland_missing_protocol_falls_back_to_xwayland(self):
+        self.native_wayland(protocol=None)
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.assertEqual((self.root / 'clipboard').read_bytes(), b'legacy-secret')
+        self.assertFalse((self.root / 'unsafe-wayland-helper').exists())
+
+    def test_wayland_missing_protocol_without_x11_fails_without_external_writer(self):
+        self.native_wayland(protocol=None)
+        (self.root / 'fakebin/xclip').unlink()
+        self.env['PATH'] = str(self.root / 'fakebin')
+        self.unlock()
+        result = self.command(['--cp', 'legacy-site'])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('Wayland data-control unavailable', result.stderr)
+        self.assertFalse((self.root / 'unsafe-wayland-helper').exists())
+
+    def test_wayland_stalled_receiver_is_bounded_and_cleanup_can_retry(self):
+        server = self.native_wayland()
+        self.unlock(timeout=2)
+        server.stall_reads = True
+        start = time.monotonic()
+        result = self.command(['--cp', 'legacy-site'])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('cannot confirm clipboard write', result.stderr)
+        self.assertLess(time.monotonic() - start, 5)
+        server.stall_reads = False
+        self.assert_ok(self.command(['--lock']))
+        self.assertEqual(server.selections, [None, None])
+
+    def test_wayland_owners_forget_values_after_suspend_retention_limit(self):
+        self.setup_clock()
+        server = self.native_wayland()
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        self.advance_clock(181)
+        end = time.monotonic() + 3
+        while server.selections != [None, None] and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(server.selections, [None, None])
+
+    def test_wayland_owners_forget_values_when_cleanup_retry_budget_is_exhausted(self):
+        server = self.native_wayland()
+        self.unlock()
+        self.assert_ok(self.command(['--cp', 'legacy-site']))
+        server.hide_mime = True
+        for _ in range(8):
+            self.assert_ok(self.command(['--lock']))
+        end = time.monotonic() + 3
+        while server.selections != [None, None] and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(server.selections, [None, None])
+        self.assertEqual(self.assert_ok(self.command(['--lock'])).strip(), 'vault locked')
 
     def test_clipboard_xsel_backend_with_fake_helper(self):
         helper = self.root / 'fakebin/xclip'

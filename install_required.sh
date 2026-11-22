@@ -10,10 +10,13 @@ sudo apt-get install -y \
     libboost-program-options-dev
 
 if ! command -v xclip >/dev/null 2>&1 &&
-   ! command -v xsel >/dev/null 2>&1 &&
-   ! command -v wl-copy >/dev/null 2>&1; then
+   ! command -v xsel >/dev/null 2>&1; then
     sudo apt-get install -y xclip ||
     sudo apt-get install -y xsel ||
-    sudo apt-get install -y wl-clipboard ||
-    echo "warning: install xclip, xsel or wl-clipboard manually for --cp/--cl"
+    echo "warning: install xclip or xsel manually for X11/XWayland --cp/--cl"
+fi
+
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    sudo apt-get install -y libwayland-client0 ||
+    echo "warning: install libwayland-client0 manually for native Wayland --cp/--cl"
 fi

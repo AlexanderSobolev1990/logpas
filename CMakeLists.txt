@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.7)
 
-project(logpas VERSION 1.3.3)
+project(logpas VERSION 1.3.4)
 
 include(GNUInstallDirs)
 
@@ -34,6 +34,8 @@ set(LOGPAS_SOURCES
     src/clock.hpp
     src/clipboard.hpp
     src/clipboard.cpp
+    src/wayland_clipboard.hpp
+    src/wayland_clipboard.cpp
     src/crypto.hpp
     src/crypto.cpp
     src/entry.hpp
@@ -81,6 +83,7 @@ target_link_libraries(logpas PRIVATE
     ${LOGPAS_OPENSSL_CRYPTO}
     ${LOGPAS_BOOST_PROGRAM_OPTIONS}
     ${SODIUM_LIB}
+    ${CMAKE_DL_LIBS}
 )
 
 install(TARGETS logpas DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -89,7 +92,7 @@ set(CPACK_GENERATOR "DEB")
 set(CPACK_PACKAGE_NAME "logpas")
 set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "alexandersobolev1990@gmail.com")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "xclip | xsel | wl-clipboard")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "xclip | xsel | libwayland-client0")
 set(CPACK_STRIP_FILES ON)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_FILE_NAME logpas_v${PROJECT_VERSION}.deb)
@@ -111,9 +114,9 @@ if(BUILD_TESTING)
         target_include_directories(logpas_test PRIVATE src ${SODIUM_INCLUDE_DIR} ${Boost_INCLUDE_DIRS})
         target_compile_definitions(logpas_test PRIVATE BOOST_BIND_GLOBAL_PLACEHOLDERS LOGPAS_VERSION="${PROJECT_VERSION}")
         target_link_libraries(logpas_test PRIVATE Threads::Threads ${LOGPAS_OPENSSL_CRYPTO}
-            ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB})
+            ${LOGPAS_BOOST_PROGRAM_OPTIONS} ${SODIUM_LIB} ${CMAKE_DL_LIBS})
         set_property(TARGET logpas_test APPEND_STRING PROPERTY LINK_FLAGS
-            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=fsync -Wl,--wrap=write -Wl,--wrap=link -Wl,--wrap=close -Wl,--wrap=clock_gettime -Wl,--wrap=prctl")
+            " -Wl,--wrap=getenv -Wl,--wrap=rename -Wl,--wrap=open -Wl,--wrap=openat -Wl,--wrap=renameat -Wl,--wrap=fsync -Wl,--wrap=write -Wl,--wrap=read -Wl,--wrap=__read_chk -Wl,--wrap=ppoll -Wl,--wrap=__ppoll_chk -Wl,--wrap=link -Wl,--wrap=close -Wl,--wrap=clock_gettime -Wl,--wrap=prctl")
         add_test(NAME logpas_regressions
             COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/regressions.py $<TARGET_FILE:logpas_test> --quick)
         add_test(NAME logpas_clipboard_timer

@@ -95,10 +95,29 @@ void parser_mutations() {
     try { Vault vault; vault.parse_json(deep); } catch (const std::exception&) { rejected = true; }
     require(rejected, "deep nesting was not bounded");
 }
+void container_types() {
+    const std::vector<std::string> invalid = {
+        "{\"entries\":{}}", "{\"entries\":{\"\":{\"site\":\"s\",\"login\":\"u\",\"password\":\"p\"}}}",
+        "{\"entries\":[[]]}", "{\"entries\":[{\"site\":{},\"login\":\"u\",\"password\":\"p\"}]}",
+        "[{\"entries\":[]}]", "{\"entries\":[{\"\":\"s\",\"\":\"u\",\"\":\"p\"}]}"
+    };
+    Vault vault; vault.add({"original", "user", "secret"});
+    for (const auto& input : invalid) {
+        auto json = bytes(input);
+        bool rejected = false;
+        try { vault.parse_json(json); } catch (const std::exception&) { rejected = true; }
+        require(rejected, "JSON container type confusion was accepted");
+        require(vault.search_sites("") == std::vector<std::string>{"original"}, "rejected JSON changed the vault");
+    }
+    for (const auto& input : {"{\"entries\":[]}", "{\"entries\":\"\"}", "{\"ent\\u0072ies\":[]}"}) {
+        auto json = bytes(input); vault.parse_json(json);
+        require(vault.search_sites("").empty(), "valid empty/legacy JSON was rejected");
+    }
+}
 }
 int main() {
     if (sodium_init() < 0) return 1;
-    try { roundtrips(); utf8_fields(); parser_mutations(); }
+    try { roundtrips(); utf8_fields(); parser_mutations(); container_types(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Core round-trips, UTF-8 validation, authentication and 2000 parser mutations passed\n";
 }

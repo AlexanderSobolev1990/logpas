@@ -1,6 +1,7 @@
 #pragma once
 #include "secure_memory.hpp"
 #include "clock.hpp"
+#include "wayland_clipboard.hpp"
 #include <array>
 #include <chrono>
 #include <vector>
@@ -38,6 +39,7 @@ private:
         return static_cast<size_t>(backend) * 2 + (primary ? 1 : 0);
     }
     std::vector<Job> jobs_;
+    WaylandClipboard wayland_;
     // No secret is retained after a job expires; keep only which selection
     // could not be cleared until a successful replacement or empty read.
     std::array<bool, 6> uncertain_{};

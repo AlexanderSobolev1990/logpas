@@ -1,8 +1,12 @@
 #include "secure_input.hpp"
 #include "secure_memory.hpp"
+#include "io.hpp"
 #include <termios.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pthread.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <atomic>
 #include <cerrno>
 #include <exception>
@@ -13,6 +17,29 @@ namespace {
 static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handling requires lock-free atomics");
 std::atomic<int> interrupted{0};
 void signal_handler(int signal) { interrupted.store(signal, std::memory_order_relaxed); }
+class InputSignalMask {
+public:
+    InputSignalMask() {
+        sigset_t signals;
+        sigemptyset(&signals);
+        for (int signal : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) sigaddset(&signals, signal);
+        if (pthread_sigmask(SIG_BLOCK, &signals, &previous_) != 0)
+            throw std::runtime_error("cannot protect terminal signal wait");
+    }
+    ~InputSignalMask() { pthread_sigmask(SIG_SETMASK, &previous_, nullptr); }
+    void wait(int fd) const {
+        check_interruption();
+        pollfd event{fd, POLLIN, 0};
+        // Unblock signals atomically with sleeping. A signal arriving after
+        // the flag check remains pending until ppoll and cannot be lost.
+        const int result = ppoll(&event, 1, nullptr, &previous_);
+        const int error = errno;
+        check_interruption();
+        if (result < 0 && error != EINTR) throw std::runtime_error("cannot wait for terminal input");
+    }
+private:
+    sigset_t previous_{};
+};
 int set_terminal(const termios& term) {
     int result;
     do { result = tcsetattr(STDIN_FILENO, TCSANOW, &term); } while (result != 0 && errno == EINTR);
@@ -22,6 +49,10 @@ class TerminalInputGuard {
 public:
     explicit TerminalInputGuard(bool hide) {
         if (!isatty(STDIN_FILENO)) throw std::runtime_error("stdin is not a terminal");
+        // Reopen the tty to obtain independent file status flags. O_NONBLOCK
+        // on dup(stdin) would also change the invoking shell's descriptor.
+        input_ = OwnedFd(open("/proc/self/fd/0", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
+        if (input_.get() < 0) throw std::runtime_error("cannot open terminal input");
         if (!hide) return;
         if (tcgetattr(STDIN_FILENO, &old_) != 0) throw std::runtime_error("cannot read terminal attributes");
         termios term = old_;
@@ -40,6 +71,7 @@ public:
         restore();
     }
     bool hidden() const { return changed_; }
+    int input_fd() const { return input_.get(); }
     bool restore() {
         if (changed_ && set_terminal(old_) != 0) return false;
         changed_ = false;
@@ -57,6 +89,7 @@ private:
         return old_.c_cc[index] != _POSIX_VDISABLE && c == old_.c_cc[index];
     }
     termios old_{};
+    OwnedFd input_;
     bool changed_ = false;
 };
 template<class Buffer> void erase_last(Buffer& value) {
@@ -92,31 +125,36 @@ template<class Buffer> Buffer read_input(const std::string& prompt, bool hidden,
     Buffer value;
     bool overflow = false;
     try {
-        for (;;) {
-            check_interruption();
-            char c = 0;
-            const ssize_t n = read(STDIN_FILENO, &c, 1);
-            if (n < 0 && errno == EINTR) { check_interruption(); continue; }
-            if (n <= 0) throw std::runtime_error("cannot read input");
-            if (c == '\n') {
-                if (overflow) throw std::runtime_error("input exceeds 4096 bytes");
-                break;
-            }
-            if (hidden) {
-                if (guard.cancel(static_cast<unsigned char>(c))) throw std::runtime_error("input cancelled");
-                if (overflow) { sodium_memzero(&c, sizeof(c)); continue; }
-                if (guard.erase(static_cast<unsigned char>(c))) { erase_last(value); continue; }
-                if (guard.kill_line(static_cast<unsigned char>(c))) { value.clear(); continue; }
-                if (guard.kill_word(static_cast<unsigned char>(c))) { erase_word(value); continue; }
-            }
-            if (value.size() >= Password::MAX_SIZE) {
+        {
+            InputSignalMask signals;
+            for (;;) {
+                signals.wait(guard.input_fd());
+                char c = 0;
+                const ssize_t n = read(guard.input_fd(), &c, 1);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n < 0 && errno == EINTR) { check_interruption(); continue; }
+                if (n <= 0) throw std::runtime_error("cannot read input");
+                if (c == '\n') {
+                    if (overflow) throw std::runtime_error("input exceeds 4096 bytes");
+                    break;
+                }
+                if (hidden) {
+                    if (guard.cancel(static_cast<unsigned char>(c))) throw std::runtime_error("input cancelled");
+                    if (overflow) { sodium_memzero(&c, sizeof(c)); continue; }
+                    if (guard.erase(static_cast<unsigned char>(c))) { erase_last(value); continue; }
+                    if (guard.kill_line(static_cast<unsigned char>(c))) { value.clear(); continue; }
+                    if (guard.kill_word(static_cast<unsigned char>(c))) { erase_word(value); continue; }
+                }
+                if (value.size() >= Password::MAX_SIZE) {
+                    sodium_memzero(&c, sizeof(c));
+                    if (hidden) { overflow = true; continue; }
+                    throw std::runtime_error("input exceeds 4096 bytes");
+                }
+                value.push_back(c);
                 sodium_memzero(&c, sizeof(c));
-                if (hidden) { overflow = true; continue; }
-                throw std::runtime_error("input exceeds 4096 bytes");
             }
-            value.push_back(c);
-            sodium_memzero(&c, sizeof(c));
         }
+        check_interruption();
         if (hidden) std::cout << std::endl;
         if (!std::cout) throw std::runtime_error("cannot write stdout");
     } catch (...) {

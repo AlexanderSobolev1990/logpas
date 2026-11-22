@@ -14,11 +14,22 @@ struct TreeGuard {
     boost::property_tree::ptree& tree;
     ~TreeGuard() { wipe_tree(tree); }
 };
-class InputBuffer : public std::streambuf {
+enum class JsonKind { Object, Array, String, Scalar };
+// PropertyTree erases container types. Keep the parser's value kinds in the
+// same preorder as its tree, so an object cannot impersonate an entries array.
+class JsonCallbacks : public boost::property_tree::json_parser::detail::standard_callbacks<boost::property_tree::ptree> {
 public:
-    explicit InputBuffer(SecretBytes& data) {
-        if (!data.empty()) setg(data.mutable_data(), data.mutable_data(), data.mutable_data() + data.size());
+    using Base = boost::property_tree::json_parser::detail::standard_callbacks<boost::property_tree::ptree>;
+    std::vector<JsonKind> kinds;
+    void on_begin_object() { kinds.push_back(JsonKind::Object); Base::on_begin_object(); }
+    void on_begin_array() { kinds.push_back(JsonKind::Array); Base::on_begin_array(); }
+    void on_begin_string() {
+        Base::on_begin_string();
+        if (!is_key()) kinds.push_back(JsonKind::String);
     }
+    void on_null() { kinds.push_back(JsonKind::Scalar); Base::on_null(); }
+    void on_boolean(bool value) { kinds.push_back(JsonKind::Scalar); Base::on_boolean(value); }
+    template<class Range> void on_number(Range value) { kinds.push_back(JsonKind::Scalar); Base::on_number(value); }
 };
 class OutputBuffer : public std::streambuf {
 public:
@@ -115,25 +126,38 @@ void Vault::parse_json(SecretBytes& json) {
             }
         }
     }
-    boost::property_tree::ptree root;
+    JsonCallbacks callbacks;
+    auto& root = callbacks.output();
     TreeGuard guard{root};
-    InputBuffer buffer(json);
-    std::istream input(&buffer);
-    boost::property_tree::read_json(input, root);
+    boost::property_tree::json_parser::detail::utf8_utf8_encoding encoding;
+    boost::property_tree::json_parser::detail::read_json_internal(
+        json.data(), json.data() + json.size(), encoding, callbacks, "");
+    auto kind = callbacks.kinds.begin();
+    const auto next_kind = [&]() {
+        if (kind == callbacks.kinds.end()) throw std::runtime_error("invalid JSON structure");
+        return *kind++;
+    };
     std::vector<Entry> parsed;
     std::set<std::string> sites;
-    if (root.size() != 1 || root.front().first != "entries")
+    if (next_kind() != JsonKind::Object || root.size() != 1 || root.front().first != "entries")
         throw std::runtime_error("vault must contain exactly one entries field");
     const auto& array = root.get_child("entries");
+    const auto array_kind = next_kind();
+    if (array_kind != JsonKind::Array &&
+        !(array_kind == JsonKind::String && array.empty() && array.data().empty()))
+        throw std::runtime_error("invalid entries array");
     if (array.size() > MAX_ENTRIES) throw std::runtime_error("vault exceeds 10000 records");
     // Older LOGPAS versions serialize an empty array as an empty string.
     if (!array.data().empty()) throw std::runtime_error("invalid entries array");
     for (const auto& item : array) {
-        if (!item.first.empty()) throw std::runtime_error("invalid entries array");
+        if (!item.first.empty() || next_kind() != JsonKind::Object)
+            throw std::runtime_error("invalid entry object");
         std::set<std::string> fields;
         for (const auto& field : item.second) {
+            const auto field_kind = next_kind();
             if ((field.first != "site" && field.first != "login" && field.first != "password") ||
-                !fields.insert(field.first).second || !field.second.empty())
+                !fields.insert(field.first).second || !field.second.empty() ||
+                field_kind == JsonKind::Array || field_kind == JsonKind::Object)
                 throw std::runtime_error("unknown, duplicate or nested entry field");
         }
         if (fields.size() != 3) throw std::runtime_error("entry requires site, login and password");
@@ -145,6 +169,7 @@ void Vault::parse_json(SecretBytes& json) {
         if (!sites.insert(e.site).second) throw std::runtime_error("duplicate site");
         parsed.push_back(e);
     }
+    if (kind != callbacks.kinds.end()) throw std::runtime_error("invalid JSON structure");
     entries.swap(parsed);
 }
 SecretBytes Vault::dump_json() const {

@@ -33,8 +33,9 @@ bool command_available(const std::string& command) {
         begin = end + 1;
     }
 }
-bool select_backend(ClipboardBackend& backend) {
-    const bool wayland = command_available("wl-copy") && command_available("wl-paste");
+bool select_backend(ClipboardBackend& backend, WaylandClipboard& native) {
+    const bool wayland = (env_is_set("WAYLAND_DISPLAY") ||
+        (!env_is_set("DISPLAY") && env_is_set("XDG_RUNTIME_DIR"))) && native.available();
     const bool xclip = command_available("xclip");
     const bool xsel = command_available("xsel");
     if (env_is_set("WAYLAND_DISPLAY") && wayland) backend = ClipboardBackend::Wayland;
@@ -47,13 +48,7 @@ bool select_backend(ClipboardBackend& backend) {
     return true;
 }
 std::vector<std::string> command_for(ClipboardBackend backend, bool primary, bool writing) {
-    if (backend == ClipboardBackend::Wayland) {
-        std::vector<std::string> args{writing ? "wl-copy" : "wl-paste"};
-        if (primary) args.push_back("--primary");
-        if (writing) { args.push_back("--type"); args.push_back("text/plain"); }
-        else args.push_back("--no-newline");
-        return args;
-    }
+    if (backend == ClipboardBackend::Wayland) throw std::logic_error("Wayland clipboard uses the native backend");
     if (backend == ClipboardBackend::Xsel)
         return {"xsel", primary ? "--primary" : "--clipboard", writing ? "--input" : "--output"};
     if (writing) return {"xclip", "-selection", primary ? "primary" : "clipboard"};
@@ -141,41 +136,44 @@ bool run_command(const std::vector<std::string>& args, bool writing,
         }
     }
     const bool success = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (success) child.release(); // xclip/wl-copy may intentionally leave an owner process.
+    if (success) child.release(); // X11 helpers may intentionally leave an owner process.
     return success;
 }
-bool write_selection(ClipboardBackend backend, bool primary, SecretView value, bool finishing = false,
+bool write_selection(WaylandClipboard& native, ClipboardBackend backend, bool primary, SecretView value, bool finishing = false,
                      BootClock::time_point budget = BootClock::time_point::max()) {
+    if (backend == ClipboardBackend::Wayland) return native.write(primary, value, finishing, budget);
     SecretBytes unused;
     return run_command(command_for(backend, primary, true), true, value, unused, finishing, budget);
 }
-bool read_selection(ClipboardBackend backend, bool primary, SecretBytes& value, bool finishing,
+bool read_selection(WaylandClipboard& native, ClipboardBackend backend, bool primary, SecretBytes& value, bool finishing,
                     BootClock::time_point budget = BootClock::time_point::max()) {
+    if (backend == ClipboardBackend::Wayland) return native.read(primary, value, finishing, budget);
     return run_command(command_for(backend, primary, false), false, std::string(), value, finishing, budget);
 }
 bool same_value(SecretView first, SecretView second) {
     return first.size() == second.size() && sodium_memcmp(first.data(), second.data(), first.size()) == 0;
 }
-bool copy_selection(ClipboardBackend backend, bool primary, SecretView value) {
-    if (!write_selection(backend, primary, value)) return false;
+bool copy_selection(WaylandClipboard& native, ClipboardBackend backend, bool primary, SecretView value) {
+    if (!write_selection(native, backend, primary, value)) return false;
     SecretBytes observed;
-    return read_selection(backend, primary, observed, false) && same_value(observed, value);
+    return read_selection(native, backend, primary, observed, false) && same_value(observed, value);
 }
 }
 void ClipboardQueue::copy(SecretView value) {
     ClipboardBackend backend;
-    if (!select_backend(backend)) throw std::runtime_error("clipboard backend not found: install xclip, xsel or wl-clipboard");
+    if (!select_backend(backend, wayland_)) throw std::runtime_error(
+        "clipboard backend not found or Wayland data-control unavailable: install xclip/xsel for X11 or enable Wayland data-control");
     // xsel reports success after silently truncating at NUL. Such a prefix
     // cannot be compared safely with our cleanup candidate afterwards.
     if (backend == ClipboardBackend::Xsel && std::memchr(value.data(), '\0', value.size()))
-        throw std::runtime_error("xsel cannot copy a value containing a NUL byte; use xclip or wl-clipboard");
+        throw std::runtime_error("xsel cannot copy a value containing a NUL byte; use xclip or native Wayland");
     // An unsuccessful helper may still have delivered the value. Retain its
     // cleanup job before attempting the write, together with earlier jobs.
     schedule(backend, false, value);
-    if (!copy_selection(backend, false, value)) throw std::runtime_error("cannot confirm clipboard write (helper failed, timed out or value differs); cleanup remains scheduled");
+    if (!copy_selection(wayland_, backend, false, value)) throw std::runtime_error("cannot confirm clipboard write (backend failed, timed out or value differs); cleanup remains scheduled");
     confirmed(backend, false);
     schedule(backend, true, value);
-    if (copy_selection(backend, true, value)) confirmed(backend, true);
+    if (copy_selection(wayland_, backend, true, value)) confirmed(backend, true);
 }
 void ClipboardQueue::schedule(ClipboardBackend backend, bool primary, SecretView value) {
     if (jobs_.size() >= 32) throw std::runtime_error("too many unconfirmed clipboard writes; retry after cleanup");
@@ -192,6 +190,14 @@ void ClipboardQueue::confirmed(ClipboardBackend backend, bool primary) {
 bool ClipboardQueue::expire(bool force) {
     const auto now = BootClock::now();
     bool ok = true;
+    const auto forget_unused_owners = [&] {
+        for (bool primary : {false, true}) {
+            const bool pending = std::any_of(jobs_.begin(), jobs_.end(), [&](const Job& job) {
+                return job.backend == ClipboardBackend::Wayland && job.primary == primary;
+            });
+            if (!pending) wayland_.forget(primary);
+        }
+    };
     for (auto it = jobs_.begin(); it != jobs_.end();) {
         if (now >= it->hard_deadline) {
             uncertain_[selection(it->backend, it->primary)] = true;
@@ -199,23 +205,24 @@ bool ClipboardQueue::expire(bool force) {
         }
         else { if (force) it->deadline = now; ++it; }
     }
+    forget_unused_owners();
     const auto budget = now + std::chrono::seconds(4);
     for (auto it = jobs_.begin(); it != jobs_.end();) {
-        if (BootClock::now() >= budget) return false;
+        if (BootClock::now() >= budget) { forget_unused_owners(); return false; }
         if (!force && now < it->deadline) { ++it; continue; }
         SecretBytes current;
         bool complete = false;
         try {
-            const bool read = read_selection(it->backend, it->primary, current, force, budget);
+            const bool read = read_selection(wayland_, it->backend, it->primary, current, force, budget);
             const bool matches = read && same_value(current, it->value);
             complete = read && !matches;
             if (matches && BootClock::now() < budget &&
-                write_selection(it->backend, it->primary, std::string(), force, budget)) {
+                write_selection(wayland_, it->backend, it->primary, std::string(), force, budget)) {
                 SecretBytes observed;
                 // A helper's exit status does not confirm that its owner or
                 // compositor changed the value. Preserve the job on doubt.
                 complete = BootClock::now() < budget &&
-                    read_selection(it->backend, it->primary, observed, force, budget) &&
+                    read_selection(wayland_, it->backend, it->primary, observed, force, budget) &&
                     !same_value(observed, it->value);
             }
         } catch (const std::exception&) { /* Treat helper setup/allocation failures as retryable. */ }
@@ -229,6 +236,7 @@ bool ClipboardQueue::expire(bool force) {
         it->deadline = BootClock::now() + std::chrono::seconds(delay);
         ++it;
     }
+    forget_unused_owners();
     if (uncertain() && (force || now >= status_deadline_)) {
         status_deadline_ = now + std::chrono::seconds(30);
         for (size_t checked = 0; checked < uncertain_.size(); ++checked) {
@@ -238,7 +246,7 @@ bool ClipboardQueue::expire(bool force) {
             if (!uncertain_[index]) continue;
             SecretBytes current;
             try {
-                if (read_selection(static_cast<ClipboardBackend>(index / 2), index % 2, current, force, budget) && current.empty())
+                if (read_selection(wayland_, static_cast<ClipboardBackend>(index / 2), index % 2, current, force, budget) && current.empty())
                     uncertain_[index] = false;
             } catch (const std::exception&) { /* Keep the failure visible. */ }
         }

@@ -6,7 +6,6 @@
 #include "io.hpp"
 #include <boost/program_options.hpp>
 #include <iostream>
-#include <fstream>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <cstdlib>
@@ -33,6 +32,49 @@ unsigned parse_timeout(const std::string& text) {
 void check_response(const Response& response) {
     if (response.result == Result::Error || response.result == Result::NeedAuth)
         throw std::runtime_error(response.message);
+}
+void write_export(SecretView data) {
+    const std::string path = storage_dir() + "/vault.json";
+    const auto fail = [&](const char* operation) {
+        throw std::runtime_error(std::string("cannot ") + operation + " export file: " + path);
+    };
+    OwnedFd directory(open(storage_dir().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (directory.get() < 0) fail("open");
+    struct stat destination{};
+    if (fstatat(directory.get(), "vault.json", &destination, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(destination.st_mode) || destination.st_uid != getuid() ||
+            destination.st_nlink != 1 || !(destination.st_mode & S_IWUSR)) fail("open");
+    } else if (errno != ENOENT) fail("open");
+
+    unsigned char random[16];
+    randombytes_buf(random, sizeof(random));
+    char suffix[33];
+    sodium_bin2hex(suffix, sizeof(suffix), random, sizeof(random));
+    const std::string name = std::string("vault.json.tmp.") + suffix;
+    OwnedFd output(openat(directory.get(), name.c_str(),
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (output.get() < 0) fail("open");
+    struct Cleanup {
+        int directory;
+        const std::string& name;
+        ~Cleanup() { unlinkat(directory, name.c_str(), 0); }
+    } cleanup{directory.get(), name};
+    if (fchmod(output.get(), 0600) != 0) fail("open");
+    size_t offset = 0;
+    while (offset < data.size()) {
+        check_interruption();
+        const ssize_t count = write(output.get(), data.data() + offset, data.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) fail("write");
+        offset += static_cast<size_t>(count);
+    }
+    if (fsync(output.get()) != 0) fail("flush");
+    try { output.finish(); } catch (...) { fail("close"); }
+    check_interruption();
+    // Replacing this directory entry never follows a symlink or changes the
+    // contents of another hard link, even if the destination changed meanwhile.
+    if (renameat(directory.get(), name.c_str(), directory.get(), "vault.json") != 0) fail("replace");
+    if (fsync(directory.get()) != 0) fail("sync");
 }
 SecretBytes read_import(const std::string& path) {
     OwnedFd input(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
@@ -261,16 +303,7 @@ int run_cli(int argc, char** argv) {
     }
     check_response(response);
     if (request.command == Command::Export) {
-        // Preserve the existing explicitly requested export behavior.
-        const std::string path = storage_dir() + "/vault.json";
-        std::ofstream output(path);
-        if (!output.is_open()) throw std::runtime_error("cannot open export file: " + path);
-        output.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
-        if (!output) throw std::runtime_error("cannot write export file: " + path);
-        output.flush();
-        if (!output) throw std::runtime_error("cannot flush export file: " + path);
-        output.close();
-        if (output.fail()) throw std::runtime_error("cannot close export file: " + path);
+        write_export(response.payload);
     } else if (!response.payload.empty()) {
         std::cout.write(response.payload.data(), static_cast<std::streamsize>(response.payload.size()));
         std::cout.flush();
