@@ -1836,7 +1836,8 @@ for phase in ['write-temp', 'sync-temp', 'close-temp', 'link-backup', 'rename-ba
 OPERATIONS = [
     ['--init'], ['--recover'], ['--passwd'], ['--lock'], ['--enc', 'unused.json'], ['--dec'],
     ['--add', 'site', 'user'], ['--upd', 'site', 'user'], ['--del', 'site'], ['--show', 'site'],
-    ['--cp', 'site'], ['--cl', 'site'], ['--srch', 'site'], ['--all'], ['--list'], ['--gen', '12'], ['--ver'], ['--status'], ['--purge-backup'],
+    ['--cp', 'site'], ['--cl', 'site'], ['-p', 'site'], ['-l', 'site'],
+    ['--srch', 'site'], ['--all'], ['--list'], ['--gen', '12'], ['--ver'], ['--status'], ['--purge-backup'],
 ]
 
 
@@ -1850,8 +1851,8 @@ def conflicting_commands(first, second):
     return test
 
 
-for first, second in itertools.combinations(OPERATIONS, 2):
-    name = 'test_conflict_' + first[0][2:].replace('-', '_') + '_' + second[0][2:].replace('-', '_')
+for first, second in itertools.permutations(OPERATIONS, 2):
+    name = 'test_conflict_' + first[0].lstrip('-').replace('-', '_') + '_' + second[0].lstrip('-').replace('-', '_')
     setattr(Scenarios, name, conflicting_commands(first, second))
 
 
@@ -1861,18 +1862,25 @@ def invalid_cli(args):
         result = self.command(args)
         self.assertEqual(result.returncode, 1, (args, result.stdout, result.stderr))
         self.assertEqual(self.vault.read_bytes(), original)
+        self.assertFalse(list(self.runtime.iterdir()))
+        self.assertFalse((self.root / 'clipboard').exists())
     return test
 
 
 INVALID_CLI = [
     ['--unknown'], ['--lis'], ['--list', 'stray'],
     ['--add'], ['--add', 'one'], ['--add', 'a', 'b', 'c'], ['--add', '', 'u'], ['--add', 's', ''],
-    ['--upd', 's'], ['--show'], ['--cp'], ['--cl'], ['--del'], ['--enc'], ['--srch'],
+    ['--upd', 's'], ['--show'], ['--cp'], ['--cl'], ['-p'], ['-l'], ['--del'], ['--enc'], ['--srch'],
     ['--gen', 'abc'], ['--gen', '0'], ['--gen', '-1'], ['--gen', '4097'], ['--gen', '2147483648'],
     ['--list', '--list'], ['--show', 's', '--show', 't'],
     ['--status', '--timeout', '20'], ['--status', '--no-cache'], ['--list', '--login', 'u'],
     ['--list', '--password'], ['--upd', 's', 'u', '--login', 'v'], ['--upd', 's', 'u', '--password'],
     ['--upd', 's', '--login', ''], ['--show', 's', '--plain'], ['--list', '--by-name'],
+    ['-l', 's', '-l', 't'], ['-p', 's', '-p', 't'],
+    ['-l', 's', '--login', 'u'], ['-p', 's', '--password'],
+    ['-l', 's', '--plain'], ['-p', 's', '--plain'],
+    ['-l', 's', 'stray'], ['-p', 's', 'stray'],
+    ['--l', 's'], ['--p', 's'], ['-L', 's'], ['-P', 's'],
 ] + [['--list', '--timeout', value] for value in ['', '-1', '3601', '1.5', 'abc', '+1', ' 1', '99999999999999999999999']]
 for index, args in enumerate(INVALID_CLI):
     setattr(Scenarios, 'test_invalid_cli_{:02d}'.format(index), invalid_cli(args))

@@ -102,6 +102,10 @@ class Usability(suite.Scenarios):
         self.assert_ok(self.command([]))
         self.assertEqual(self.assert_ok(self.command(['--show', '2'])), 'second-row\nq\n')
         self.assertEqual(self.assert_ok(self.command(['--show', '2', '--by-name'])), 'numeric-name\np\n')
+        self.assert_ok(self.command(['-l', '2', '--by-name']))
+        self.assertEqual((self.root / 'clipboard').read_text(), 'numeric-name')
+        self.assert_ok(self.command(['-p', '2', '--by-name']))
+        self.assertEqual((self.root / 'clipboard').read_text(), 'p')
 
     def test_mutations_make_old_numbers_stale_until_relisted(self):
         self.unlock()
@@ -145,6 +149,43 @@ class Usability(suite.Scenarios):
         self.assertEqual((self.root / 'clipboard').read_text(), 'Иван')
         self.assertIn('requires a terminal', self.command(['--cp']).stderr)
 
+    def test_short_copy_options_preserve_fields_and_support_picker(self):
+        self.unlock()
+        for short, long, expected in [('-l', '--cl', 'legacy-user'), ('-p', '--cp', 'legacy-secret')]:
+            for option in [short, long]:
+                for selector in ['legacy-site', '1']:
+                    with self.subTest(option=option, selector=selector):
+                        self.assert_ok(self.command([option, selector]))
+                        self.assertEqual((self.root / 'clipboard').read_text(), expected)
+            terminal = self.terminal([short])
+            terminal.expect('Record number (Enter cancels): ')
+            terminal.send('1')
+            code, output = terminal.finish()
+            self.assertEqual(code, 0, output)
+            self.assertEqual((self.root / 'clipboard').read_text(), expected)
+
+    def test_combined_short_options_cannot_copy_a_matching_site(self):
+        sites = ['p', 'l', 'ogin', 'assword', 'asswd', 'urge-backup', 'lain', 'ist', 'ock',
+                 '=legacy-site', 'legacy-site']
+        self.import_entries([{'site': site, 'login': 'login:' + site, 'password': 'password:' + site}
+                             for site in sites])
+        for args, expected in [(['-l', 'p'], 'login:p'), (['-p', 'l'], 'password:l'),
+                               (['--cl=legacy-site'], 'login:legacy-site'),
+                               (['--cp=legacy-site'], 'password:legacy-site')]:
+            self.assert_ok(self.command(args))
+            self.assertEqual((self.root / 'clipboard').read_text(), expected)
+        self.assert_ok(self.command(['--cl', 'p']))
+        original = self.vault.read_bytes()
+        for option in ['-lp', '-pl', '-login', '-password', '-passwd', '-purge-backup', '-plain',
+                       '-list', '-lock', '-p=legacy-site', '-l=legacy-site',
+                       '-plegacy-site', '-llegacy-site']:
+            with self.subTest(option=option):
+                result = self.command([option])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('space', result.stderr)
+                self.assertEqual((self.root / 'clipboard').read_text(), 'login:p')
+                self.assertEqual(self.vault.read_bytes(), original)
+
     def test_partial_update_and_interactive_no_change(self):
         self.unlock()
         self.assert_ok(self.command(['--upd', '1', '--login', 'updated']))
@@ -181,7 +222,7 @@ class Usability(suite.Scenarios):
         self.assertEqual(code, 0, output)
         self.assertEqual(output.count('Master password: '), 1)
         self.assertIn('Vault locked', self.status())
-        terminal = self.auth(['--cp', '--no-cache'])
+        terminal = self.auth(['-p', '--no-cache'])
         terminal.expect('Record number (Enter cancels): ')
         terminal.send('1')
         code, output = terminal.finish()

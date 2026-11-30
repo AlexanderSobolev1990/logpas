@@ -232,18 +232,18 @@ int run_cli(int argc, char** argv) {
         "Usage: logpas --show <site-or-number>"
     )
     (
-        "cp",
+        "cp,p",
         po::value<std::string>()->implicit_value(""),
         "Copy password by site name or displayed number; omit the selector to choose interactively.\n"
         "Note: clipboard will be cleared in 60 sec.\n"
-        "Usage: logpas --cp [site-or-number]"
+        "Usage: logpas -p [site-or-number] (or --cp); separate the selector with a space"
     )
     (
-        "cl",
+        "cl,l",
         po::value<std::string>()->implicit_value(""),
         "Copy login by site name or displayed number; omit the selector to choose interactively.\n"
         "Note: clipboard will be cleared in 60 sec.\n"
-        "Usage: logpas --cl [site-or-number]"
+        "Usage: logpas -l [site-or-number] (or --cl); separate the selector with a space"
     )
     (
         "srch",
@@ -305,8 +305,20 @@ int run_cli(int argc, char** argv) {
         ("login", po::value<std::string>(), "Change only the login with --upd")
         ("password", "Prompt for a new entry password with --upd");
     const int style = po::command_line_style::default_style & ~po::command_line_style::allow_guessing;
+    const auto parsed = po::command_line_parser(argc, argv).options(desc).style(style).run();
+    for (const auto& option : parsed.options) {
+        if (option.position_key >= 0)
+            throw std::runtime_error("unexpected positional argument (see --help)");
+        // Boost accepts attached values for these optional-value options:
+        // -lp would otherwise copy the login for the site named "p".
+        if ((option.string_key == "cl" || option.string_key == "cp") && !option.original_tokens.empty()) {
+            const auto& spelling = option.original_tokens.front();
+            if (spelling.size() > 2 && spelling[0] == '-' && spelling[1] != '-')
+                throw std::runtime_error("use a space after -l or -p (see --help)");
+        }
+    }
     po::variables_map vm;
-    po::store(po::command_line_parser(argc, argv).options(desc).style(style).run(), vm);
+    po::store(parsed, vm);
     po::notify(vm);
     if (vm.count("help")) {
         desc.print(std::cout, 20); std::cout << std::endl;
